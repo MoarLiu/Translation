@@ -1,5 +1,23 @@
 # Changelog
 
+## Translation 1.1.0 (2026-07-11)
+
+- Stopped the manual translation window from reading or sending clipboard contents until the user explicitly requests translation.
+- Bound provider credentials to provider origins with rollback-safe secret-reference updates while retaining the local JSON credential store.
+- Prevented ambiguous network and response failures from replaying billable translation requests.
+- Preserved source whitespace and rejected provider output when protected line-break markers are changed.
+- Added request/response size limits, persistence corruption recovery, and visible local-HTTP warnings.
+- Fixed stale translation results, selection-popup preference state, multi-display AX coordinates, dark-mode panels, window closing, and activity status reporting.
+- Added history enable/disable, delete-one, and clear-all controls.
+- Removed test-target framework and runtime paths tied to one Command Line Tools installation.
+- Added Swift/tool capability checks with actionable `DEVELOPER_DIR` guidance.
+- Made the default DMG a verified arm64 + x86_64 universal artifact targeting macOS 12.0.
+- Added dynamic test-bundle discovery and architecture checks, with exact app minimum-OS validation on staged and mounted release binaries.
+- Added checksum verification, read-only DMG mounting, bundle metadata checks, and strict code-signature verification to the release preflight.
+- Added optional Developer ID signing, hardened runtime with the Apple Events automation entitlement, `notarytool` submission, stapling, and Gatekeeper validation.
+- Added macOS CI for package/script validation and the complete ad-hoc universal release preflight.
+- Made development relaunches target only this repository's staged executable and removed process termination from packaging.
+
 ## Translation 1.0.0 (2026-06-20)
 
 - Added English and Simplified Chinese localization resources for the macOS app UI.

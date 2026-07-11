@@ -77,7 +77,21 @@ final class TranslationLocalCredentialStore: TranslationCredentialStoring {
         guard fileManager.fileExists(atPath: url.path) else {
             return .empty
         }
-        return try decoder.decode(Document.self, from: Data(contentsOf: url))
+
+        let data = try Data(contentsOf: url)
+        do {
+            return try decoder.decode(Document.self, from: data)
+        } catch {
+            let backupURL = try TranslationPersistenceRecovery.quarantineCorruptFile(
+                at: url,
+                fileManager: fileManager
+            )
+            TranslationPersistenceAlert.reportCorruptFileRecovery(
+                context: TranslationL10n.text("Translation AI Credentials"),
+                backupURL: backupURL
+            )
+            return .empty
+        }
     }
 
     private func save(_ document: Document) throws {
@@ -87,8 +101,18 @@ final class TranslationLocalCredentialStore: TranslationCredentialStoring {
     }
 }
 
+enum TranslationPersistenceRecovery {
+    static func quarantineCorruptFile(at url: URL, fileManager: FileManager = .default) throws -> URL {
+        let backupName = "\(url.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString).backup"
+        let backupURL = url.deletingLastPathComponent().appendingPathComponent(backupName)
+        try fileManager.moveItem(at: url, to: backupURL)
+        return backupURL
+    }
+}
+
 enum TranslationPersistenceAlert {
     static func reportSaveFailure(context: String, error: Error) {
+        guard !isSuppressed else { return }
         DispatchQueue.main.async {
             TranslationNonBlockingAlert.present(
                 messageText: TranslationL10n.format("%@ save failed", context),
@@ -96,5 +120,31 @@ enum TranslationPersistenceAlert {
                 tone: .warning
             )
         }
+    }
+
+    static func reportLoadFailure(context: String, error: Error) {
+        guard !isSuppressed else { return }
+        DispatchQueue.main.async {
+            TranslationNonBlockingAlert.present(
+                messageText: TranslationL10n.format("%@ load failed", context),
+                informativeText: error.localizedDescription,
+                tone: .warning
+            )
+        }
+    }
+
+    static func reportCorruptFileRecovery(context: String, backupURL: URL) {
+        guard !isSuppressed else { return }
+        DispatchQueue.main.async {
+            TranslationNonBlockingAlert.present(
+                messageText: TranslationL10n.format("%@ was reset after file corruption", context),
+                informativeText: TranslationL10n.format("The original file was preserved at: %@", backupURL.path),
+                tone: .warning
+            )
+        }
+    }
+
+    private static var isSuppressed: Bool {
+        ProcessInfo.processInfo.environment["TRANSLATION_SUPPRESS_PERSISTENCE_ALERTS"] == "1"
     }
 }

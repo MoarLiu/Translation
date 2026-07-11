@@ -1,9 +1,6 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-let developerFrameworks = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
-let developerLibraries = "/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
-
 let package = Package(
     name: "Translation",
     defaultLocalization: "en",
@@ -17,9 +14,7 @@ let package = Package(
         .target(
             name: "TranslationCore",
             path: "macos-menu-bar",
-            resources: [
-                .process("Resources")
-            ],
+            exclude: ["Resources"],
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],
@@ -43,18 +38,13 @@ let package = Package(
             dependencies: ["TranslationCore"],
             path: "Tests",
             swiftSettings: [
-                .unsafeFlags(["-F", developerFrameworks])
+                .swiftLanguageMode(.v5)
             ],
             linkerSettings: [
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("Combine"),
-                .linkedFramework("SwiftUI"),
-                .unsafeFlags([
-                    "-F", developerFrameworks,
-                    "-Xlinker", "-rpath", "-Xlinker", developerFrameworks,
-                    "-Xlinker", "-rpath", "-Xlinker", developerLibraries
-                ])
+                .linkedFramework("SwiftUI")
             ]
         )
     ]

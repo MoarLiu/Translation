@@ -3,125 +3,176 @@ set -euo pipefail
 
 APP_NAME="Translation"
 BUNDLE_ID="com.crazyjal.translation"
-
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/script/version.env"
+source "$ROOT_DIR/script/common.sh"
+
+CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:--}"
+NOTARYTOOL_PROFILE="${NOTARYTOOL_PROFILE:-}"
+RUN_TESTS="${RUN_TESTS:-1}"
+ENTITLEMENTS_PATH="$ROOT_DIR/script/Translation.entitlements"
+
+case "$RUN_TESTS" in
+  0|1) ;;
+  *) translation_error "RUN_TESTS must be 0 or 1" ;;
+esac
+
+require_packaging_tools
+
+RELEASE_ARCH_ARRAY=()
+for arch in $RELEASE_ARCHS; do
+  case "$arch" in
+    arm64|x86_64) ;;
+    *) translation_error "unsupported release architecture '$arch'; expected arm64 and/or x86_64" ;;
+  esac
+
+  for existing_arch in "${RELEASE_ARCH_ARRAY[@]:-}"; do
+    [[ "$existing_arch" != "$arch" ]] || translation_error "duplicate release architecture '$arch'"
+  done
+  RELEASE_ARCH_ARRAY+=("$arch")
+done
+[[ "${#RELEASE_ARCH_ARRAY[@]}" -gt 0 ]] || translation_error "RELEASE_ARCHS must contain at least one architecture"
+
+ARTIFACT_ARCH_LABEL="${RELEASE_ARCH_ARRAY[0]}"
+if [[ "${#RELEASE_ARCH_ARRAY[@]}" -eq 2 ]]; then
+  ARTIFACT_ARCH_LABEL="universal"
+fi
 
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
-APP_CONTENTS="$APP_BUNDLE/Contents"
-APP_MACOS="$APP_CONTENTS/MacOS"
-APP_RESOURCES="$APP_CONTENTS/Resources"
-APP_BINARY="$APP_MACOS/$APP_NAME"
-INFO_PLIST="$APP_CONTENTS/Info.plist"
+APP_BINARY="$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 DMG_ROOT="$DIST_DIR/dmg-root"
-DMG_PATH="$DIST_DIR/$APP_NAME-$APP_VERSION.dmg"
+DMG_PATH="$DIST_DIR/$APP_NAME-$APP_VERSION-macos-$ARTIFACT_ARCH_LABEL.dmg"
 CHECKSUM_PATH="$DMG_PATH.sha256"
+SCRATCH_ROOT="$ROOT_DIR/.build/release-package"
+STAGED_APP="$DIST_DIR/.$APP_NAME.app.stage.$$"
+COMBINED_BINARY="$DIST_DIR/.$APP_NAME.combined.$$"
+EXPECTED_HARDENED_RUNTIME=0
+EXPECTED_NOTARIZED=0
 
-assert_macos_minos() {
-  local binary="$1"
-  local minos
-
-  minos="$(xcrun vtool -show-build "$binary" | awk '/minos/ { print $2; exit }')"
-  if [[ "$minos" != "$MIN_SYSTEM_VERSION" ]]; then
-    echo "error: $binary has Mach-O minos $minos; expected $MIN_SYSTEM_VERSION" >&2
-    exit 1
-  fi
+cleanup() {
+  rm -rf "$STAGED_APP" "$COMBINED_BINARY"
 }
+trap cleanup EXIT
 
-pkill -x "$APP_NAME" >/dev/null 2>&1 || true
-
-swift build -c release --product "$APP_NAME"
-BUILD_OUTPUT_DIR="$(swift build -c release --show-bin-path)"
-BUILD_BINARY="$BUILD_OUTPUT_DIR/$APP_NAME"
-
-rm -rf "$APP_BUNDLE" "$DMG_ROOT" "$DMG_PATH" "$CHECKSUM_PATH"
-mkdir -p "$APP_MACOS" "$APP_RESOURCES"
-cp "$BUILD_BINARY" "$APP_BINARY"
-chmod +x "$APP_BINARY"
-
-if [[ -f "$ROOT_DIR/assets/translation-icon.icns" ]]; then
-  /usr/bin/ditto --noextattr --noacl "$ROOT_DIR/assets/translation-icon.icns" "$APP_RESOURCES/AppIcon.icns"
+if [[ "$RUN_TESTS" -eq 1 ]]; then
+  "$ROOT_DIR/script/run-tests.sh"
 fi
 
-if [[ -f "$ROOT_DIR/assets/translation-menubar-template.png" ]]; then
-  /usr/bin/ditto --noextattr --noacl "$ROOT_DIR/assets/translation-menubar-template.png" "$APP_RESOURCES/TranslationMenuBarIcon.png"
+rm -rf "$SCRATCH_ROOT"
+mkdir -p "$DIST_DIR"
+
+RELEASE_BINARIES=()
+RELEASE_OUTPUT_DIRS=()
+for arch in "${RELEASE_ARCH_ARRAY[@]}"; do
+  triple="${arch}-apple-macosx${MIN_SYSTEM_VERSION}"
+  scratch_path="$SCRATCH_ROOT/$arch"
+
+  echo "Building $APP_NAME release for $triple"
+  if ! swift build \
+    --scratch-path "$scratch_path" \
+    --triple "$triple" \
+    -c release \
+    --product "$APP_NAME"; then
+    developer_tools_hint
+    translation_error "release build failed for $triple; select a full Xcode toolchain if the active Command Line Tools cannot cross-compile this architecture"
+  fi
+
+  build_output_dir="$(swift build \
+    --scratch-path "$scratch_path" \
+    --triple "$triple" \
+    -c release \
+    --show-bin-path)"
+  build_binary="$build_output_dir/$APP_NAME"
+  [[ -x "$build_binary" ]] || translation_error "release executable not found: $build_binary"
+  assert_macos_minos "$build_binary" "$MIN_SYSTEM_VERSION"
+  assert_binary_archs "$build_binary" "$arch"
+  RELEASE_OUTPUT_DIRS+=("$build_output_dir")
+  RELEASE_BINARIES+=("$build_binary")
+done
+
+stage_translation_app "${RELEASE_OUTPUT_DIRS[0]}" "${RELEASE_BINARIES[0]}" "$STAGED_APP"
+
+if [[ "${#RELEASE_BINARIES[@]}" -eq 1 ]]; then
+  /usr/bin/ditto --noextattr --noacl "${RELEASE_BINARIES[0]}" "$COMBINED_BINARY"
+else
+  xcrun lipo -create "${RELEASE_BINARIES[@]}" -output "$COMBINED_BINARY"
 fi
+/usr/bin/ditto --noextattr --noacl "$COMBINED_BINARY" "$STAGED_APP/Contents/MacOS/$APP_NAME"
+chmod +x "$STAGED_APP/Contents/MacOS/$APP_NAME"
+assert_macos_minos "$STAGED_APP/Contents/MacOS/$APP_NAME" "$MIN_SYSTEM_VERSION"
+assert_binary_archs "$STAGED_APP/Contents/MacOS/$APP_NAME" "${RELEASE_ARCH_ARRAY[@]}"
 
-mkdir -p "$APP_RESOURCES/en.lproj" "$APP_RESOURCES/zh-Hans.lproj"
-cat >"$APP_RESOURCES/en.lproj/InfoPlist.strings" <<'STRINGS'
-"NSAppleEventsUsageDescription" = "Translation uses Apple Events to read the current browser selection for translation when Chrome is frontmost.";
-STRINGS
-cat >"$APP_RESOURCES/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
-"NSAppleEventsUsageDescription" = "当 Chrome 位于最前方时，Translation 会使用 Apple Events 读取当前浏览器选中文本以便翻译。";
-STRINGS
+while IFS= read -r -d '' nested_bundle; do
+  if [[ "$CODE_SIGN_IDENTITY" == "-" ]]; then
+    /usr/bin/codesign --force --sign - "$nested_bundle"
+  else
+    /usr/bin/codesign --force --timestamp --sign "$CODE_SIGN_IDENTITY" "$nested_bundle"
+  fi
+done < <(find "$STAGED_APP/Contents/Resources" -type d -name '*.bundle' -print0)
 
-while IFS= read -r -d '' resource_bundle; do
-  bundle_name="$(basename "$resource_bundle")"
-  /usr/bin/ditto --noextattr --noacl "$resource_bundle" "$APP_RESOURCES/$bundle_name"
-done < <(find "$BUILD_OUTPUT_DIR" -maxdepth 1 -type d -name '*.bundle' -print0)
-
-cat >"$INFO_PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDisplayName</key>
-  <string>$APP_NAME</string>
-  <key>CFBundleExecutable</key>
-  <string>$APP_NAME</string>
-  <key>CFBundleIconFile</key>
-  <string>AppIcon</string>
-  <key>CFBundleIdentifier</key>
-  <string>$BUNDLE_ID</string>
-  <key>CFBundleName</key>
-  <string>$APP_NAME</string>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleLocalizations</key>
-  <array>
-    <string>en</string>
-    <string>zh-Hans</string>
-  </array>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>$APP_VERSION</string>
-  <key>CFBundleVersion</key>
-  <string>$APP_BUILD</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>$MIN_SYSTEM_VERSION</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSAppleEventsUsageDescription</key>
-  <string>Translation uses Apple Events to read the current browser selection for translation when Chrome is frontmost.</string>
-  <key>NSPrincipalClass</key>
-  <string>NSApplication</string>
-</dict>
-</plist>
-PLIST
-
-/usr/bin/plutil -lint "$INFO_PLIST" >/dev/null
-assert_macos_minos "$APP_BINARY"
-
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null
-  codesign --verify --deep --strict "$APP_BUNDLE"
+if [[ "$CODE_SIGN_IDENTITY" == "-" ]]; then
+  /usr/bin/codesign --force --sign - "$STAGED_APP"
+else
+  [[ -f "$ENTITLEMENTS_PATH" ]] || translation_error "hardened-runtime entitlements not found: $ENTITLEMENTS_PATH"
+  /usr/bin/plutil -lint "$ENTITLEMENTS_PATH" >/dev/null
+  /usr/bin/codesign \
+    --force \
+    --options runtime \
+    --timestamp \
+    --entitlements "$ENTITLEMENTS_PATH" \
+    --sign "$CODE_SIGN_IDENTITY" \
+    "$STAGED_APP"
+  EXPECTED_HARDENED_RUNTIME=1
 fi
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
 
+# Replacing an app bundle on disk does not terminate any process. Packaging is
+# deliberately side-effect free with respect to a running Translation copy.
+rm -rf "$APP_BUNDLE"
+mv "$STAGED_APP" "$APP_BUNDLE"
+
+rm -rf "$DMG_ROOT" "$DMG_PATH" "$CHECKSUM_PATH"
 mkdir -p "$DMG_ROOT"
 /usr/bin/ditto --noextattr --noacl "$APP_BUNDLE" "$DMG_ROOT/$APP_NAME.app"
 ln -s /Applications "$DMG_ROOT/Applications"
 find "$DMG_ROOT" -name .DS_Store -delete
 
-hdiutil create \
+/usr/bin/hdiutil create \
   -volname "$APP_NAME $APP_VERSION" \
   -srcfolder "$DMG_ROOT" \
   -ov \
   -format UDZO \
   "$DMG_PATH" >/dev/null
 
+if [[ "$CODE_SIGN_IDENTITY" != "-" ]]; then
+  /usr/bin/codesign --force --timestamp --sign "$CODE_SIGN_IDENTITY" "$DMG_PATH"
+  /usr/bin/codesign --verify --verbose=2 "$DMG_PATH"
+fi
+
+if [[ -n "$NOTARYTOOL_PROFILE" ]]; then
+  [[ "$CODE_SIGN_IDENTITY" != "-" ]] || translation_error "notarization requires a Developer ID Application identity, not ad-hoc signing"
+  xcrun --find notarytool >/dev/null 2>&1 || translation_error "xcrun could not locate notarytool"
+  xcrun --find stapler >/dev/null 2>&1 || translation_error "xcrun could not locate stapler"
+
+  xcrun notarytool submit \
+    "$DMG_PATH" \
+    --keychain-profile "$NOTARYTOOL_PROFILE" \
+    --wait
+  xcrun stapler staple "$DMG_PATH"
+  xcrun stapler validate "$DMG_PATH"
+  EXPECTED_NOTARIZED=1
+fi
+
 (
   cd "$DIST_DIR"
-  shasum -a 256 "$(basename "$DMG_PATH")"
-) | tee "$CHECKSUM_PATH"
+  /usr/bin/shasum -a 256 "$(basename "$DMG_PATH")"
+) >"$CHECKSUM_PATH"
+
+EXPECTED_ARCHS="$RELEASE_ARCHS" \
+EXPECTED_HARDENED_RUNTIME="$EXPECTED_HARDENED_RUNTIME" \
+EXPECTED_NOTARIZED="$EXPECTED_NOTARIZED" \
+  "$ROOT_DIR/script/verify_dmg.sh" "$DMG_PATH"
+
+echo "Created $DMG_PATH"
+echo "Created $CHECKSUM_PATH"

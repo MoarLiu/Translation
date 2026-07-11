@@ -4,6 +4,7 @@ struct TranslationProviderBaseURLValidation: Equatable {
     let url: URL
     let normalizedString: String
     let usesLoopbackHTTP: Bool
+    let originIdentifier: String
 }
 
 enum TranslationProviderBaseURLError: LocalizedError, Equatable {
@@ -44,11 +45,21 @@ enum TranslationProviderBaseURLPolicy {
         }
 
         if scheme == "https" {
-            return TranslationProviderBaseURLValidation(url: url, normalizedString: trimmed, usesLoopbackHTTP: false)
+            return TranslationProviderBaseURLValidation(
+                url: url,
+                normalizedString: trimmed,
+                usesLoopbackHTTP: false,
+                originIdentifier: originIdentifier(for: url, scheme: scheme, host: host)
+            )
         }
 
         if scheme == "http", isLoopback(host: host) {
-            return TranslationProviderBaseURLValidation(url: url, normalizedString: trimmed, usesLoopbackHTTP: true)
+            return TranslationProviderBaseURLValidation(
+                url: url,
+                normalizedString: trimmed,
+                usesLoopbackHTTP: true,
+                originIdentifier: originIdentifier(for: url, scheme: scheme, host: host)
+            )
         }
 
         if scheme == "http" {
@@ -82,5 +93,13 @@ enum TranslationProviderBaseURLPolicy {
         return normalized == "localhost"
             || normalized == "127.0.0.1"
             || normalized == "::1"
+    }
+
+    private static func originIdentifier(for url: URL, scheme: String, host: String) -> String {
+        let normalizedHost = host
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(normalizedHost):\(port)"
     }
 }

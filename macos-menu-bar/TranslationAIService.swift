@@ -38,6 +38,10 @@ private enum TranslationAIRequestError: LocalizedError {
     case invalidResponse
     case requestFailed(Int, String)
     case emptyResponse
+    case inputTooLarge(Int)
+    case requestBodyTooLarge(Int)
+    case responseTooLarge(Int)
+    case structureMarkersChanged
 
     var errorDescription: String? {
         switch self {
@@ -56,6 +60,14 @@ private enum TranslationAIRequestError: LocalizedError {
             return TranslationL10n.format("Provider request failed: HTTP %d, %@.", status, message)
         case .emptyResponse:
             return TranslationL10n.text("The provider returned no text.")
+        case .inputTooLarge(let maximumBytes):
+            return TranslationL10n.format("The source text is too large. Keep it under %d KB.", maximumBytes / 1024)
+        case .requestBodyTooLarge(let maximumBytes):
+            return TranslationL10n.format("The protected translation request is too large. Keep it under %d KB.", maximumBytes / 1024)
+        case .responseTooLarge(let maximumBytes):
+            return TranslationL10n.format("The provider response exceeded the %d KB safety limit.", maximumBytes / 1024)
+        case .structureMarkersChanged:
+            return TranslationL10n.text("The provider changed protected line-break markers, so the translation was rejected to prevent structure loss.")
         }
     }
 }
@@ -91,6 +103,11 @@ enum TranslationAIInputSource: String, Codable, Equatable, CaseIterable {
 final class TranslationAIService {
     typealias ProviderResolver = () throws -> TranslationAIProviderConfiguration
     typealias ProviderDisplayNameResolver = () -> String
+
+    static let maximumInputBytes = 64 * 1024
+    static let maximumRequestBodyBytes = 1024 * 1024
+    static let maximumResponseBytes = 1024 * 1024
+    static let requestTimeout: TimeInterval = 60
 
     private enum CompletionEndpoint: String {
         case responses
@@ -147,6 +164,9 @@ final class TranslationAIService {
         guard !trimmed.isEmpty else {
             return ""
         }
+        guard text.utf8.count <= Self.maximumInputBytes else {
+            throw TranslationAIRequestError.inputTooLarge(Self.maximumInputBytes)
+        }
 
         let provider = try providerResolver()
         let structure = TranslationStructureProtection.protect(text)
@@ -161,7 +181,7 @@ final class TranslationAIService {
         """
         let messages = [TranslationAIChatMessage(role: .user, text: structure.protectedText)]
         let translated = try await complete(provider: provider, systemPrompt: systemPrompt, messages: messages)
-        return structure.restore(translated)
+        return try structure.restore(translated)
     }
 
     private func complete(provider: TranslationAIProviderConfiguration, systemPrompt: String, messages: [TranslationAIChatMessage]) async throws -> String {
@@ -191,10 +211,6 @@ final class TranslationAIService {
                 guard Self.shouldFallbackToChatCompletions(forHTTPStatus: status) else {
                     throw error
                 }
-                let text = try await completeWithChatCompletionsAPI(provider: provider, systemPrompt: systemPrompt, messages: messages)
-                rememberCompletionEndpoint(.chatCompletions, for: preferenceKey)
-                return text
-            case .invalidResponse, .emptyResponse:
                 let text = try await completeWithChatCompletionsAPI(provider: provider, systemPrompt: systemPrompt, messages: messages)
                 rememberCompletionEndpoint(.chatCompletions, for: preferenceKey)
                 return text
@@ -257,15 +273,14 @@ final class TranslationAIService {
                 rememberSuccessfulEndpointURL(url, cacheKey: cacheKey)
                 return text
             } catch let error as TranslationAIRequestError {
-                lastError = error
                 if case .requestFailed(let status, _) = error,
-                   !Self.shouldTryNextEndpointCandidate(forHTTPStatus: status) {
-                    throw error
+                   Self.shouldTryNextEndpointCandidate(forHTTPStatus: status) {
+                    lastError = error
+                    continue
                 }
-                continue
+                throw error
             } catch {
-                lastError = error
-                continue
+                throw error
             }
         }
 
@@ -329,11 +344,38 @@ final class TranslationAIService {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
+        request.timeoutInterval = Self.requestTimeout
+        let requestBody = try JSONSerialization.data(withJSONObject: body, options: [])
+        guard requestBody.count <= Self.maximumRequestBodyBytes else {
+            throw TranslationAIRequestError.requestBodyTooLarge(Self.maximumRequestBodyBytes)
+        }
+        request.httpBody = requestBody
 
-        let (data, response) = try await urlSession.data(for: request)
+        let (bytes, response) = try await urlSession.bytes(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw TranslationAIRequestError.invalidResponse
+        }
+
+        if Self.shouldTryNextEndpointCandidate(forHTTPStatus: httpResponse.statusCode) {
+            bytes.task.cancel()
+            throw TranslationAIRequestError.requestFailed(httpResponse.statusCode, "")
+        }
+
+        if httpResponse.expectedContentLength > Int64(Self.maximumResponseBytes) {
+            bytes.task.cancel()
+            throw TranslationAIRequestError.responseTooLarge(Self.maximumResponseBytes)
+        }
+
+        var data = Data()
+        if httpResponse.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(httpResponse.expectedContentLength), Self.maximumResponseBytes))
+        }
+        for try await byte in bytes {
+            if data.count >= Self.maximumResponseBytes {
+                bytes.task.cancel()
+                throw TranslationAIRequestError.responseTooLarge(Self.maximumResponseBytes)
+            }
+            data.append(byte)
         }
 
         guard (200..<300).contains(httpResponse.statusCode) else {
@@ -351,7 +393,7 @@ final class TranslationAIService {
         if let outputText = object["output_text"] as? String {
             let trimmed = outputText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                return trimmed
+                return outputText
             }
         }
 
@@ -365,8 +407,8 @@ final class TranslationAIService {
                         ?? (contentItem["output_text"] as? String)
                 }
             }
-            let text = parts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty {
+            let text = parts.joined(separator: "\n")
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return text
             }
         }
@@ -377,7 +419,7 @@ final class TranslationAIService {
            let content = message["content"] as? String {
             let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                return trimmed
+                return content
             }
         }
 
@@ -474,34 +516,37 @@ private struct TranslationStructureProtection {
         return TranslationStructureProtection(protectedText: output, lineBreaks: lineBreaks, tokenPrefix: tokenPrefix)
     }
 
-    func restore(_ translatedText: String) -> String {
+    func restore(_ translatedText: String) throws -> String {
         guard !lineBreaks.isEmpty else {
             return translatedText
         }
 
-        let replacements = Dictionary(uniqueKeysWithValues: lineBreaks.map { ($0.token, $0.value) })
-        let tokenLength = tokenPrefix.count + 7
-        var output = ""
-        output.reserveCapacity(translatedText.count)
-        var index = translatedText.startIndex
-
-        while index < translatedText.endIndex {
-            if translatedText[index...].hasPrefix(tokenPrefix) {
-                guard let tokenEnd = translatedText.index(index, offsetBy: tokenLength, limitedBy: translatedText.endIndex) else {
-                    break
-                }
-                let candidate = String(translatedText[index..<tokenEnd])
-                if let replacement = replacements[candidate] {
-                    output.append(replacement)
-                }
-                index = tokenEnd
-                continue
+        var foundTokens: [String] = []
+        var searchStart = translatedText.startIndex
+        while searchStart < translatedText.endIndex,
+              let prefixRange = translatedText.range(
+                  of: tokenPrefix,
+                  range: searchStart..<translatedText.endIndex
+              ) {
+            guard let suffixRange = translatedText.range(
+                of: ">>>",
+                range: prefixRange.upperBound..<translatedText.endIndex
+            ) else {
+                throw TranslationAIRequestError.structureMarkersChanged
             }
-
-            output.append(translatedText[index])
-            index = translatedText.index(after: index)
+            foundTokens.append(String(translatedText[prefixRange.lowerBound..<suffixRange.upperBound]))
+            searchStart = suffixRange.upperBound
         }
 
+        let expectedTokens = lineBreaks.map(\.token)
+        guard foundTokens == expectedTokens else {
+            throw TranslationAIRequestError.structureMarkersChanged
+        }
+
+        var output = translatedText
+        for lineBreak in lineBreaks {
+            output = output.replacingOccurrences(of: lineBreak.token, with: lineBreak.value)
+        }
         return output
     }
 

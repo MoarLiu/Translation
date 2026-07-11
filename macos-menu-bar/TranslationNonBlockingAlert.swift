@@ -18,8 +18,6 @@ enum TranslationNonBlockingAlert {
 }
 
 enum TranslationModalPanelStyle {
-    static let whiteBackplateColor = NSColor(calibratedWhite: 1.0, alpha: 1.0)
-
     static func applyPopupWindowChrome(to window: NSWindow) {
         window.backgroundColor = .clear
         window.isOpaque = false
@@ -39,9 +37,6 @@ enum TranslationModalPanelStyle {
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.onCancel = {
-            NSApp.stopModal(withCode: .cancel)
-        }
         return panel
     }
 
@@ -51,22 +46,12 @@ enum TranslationModalPanelStyle {
 
     static func installGlassContent(_ content: NSView, in panel: NSPanel, cornerRadius: CGFloat = 24) {
         let container = TranslationModalChromeView(cornerRadius: cornerRadius)
-        let background = NSView()
-
-        background.translatesAutoresizingMaskIntoConstraints = false
-        background.wantsLayer = true
-        background.layer?.backgroundColor = whiteBackplateColor.cgColor
-        container.addSubview(background)
 
         content.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(content)
         panel.contentView = container
 
         NSLayoutConstraint.activate([
-            background.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            background.topAnchor.constraint(equalTo: container.topAnchor),
-            background.bottomAnchor.constraint(equalTo: container.bottomAnchor),
             content.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             content.topAnchor.constraint(equalTo: container.topAnchor),
@@ -132,6 +117,10 @@ private final class TranslationModalPanel: NSPanel {
         }
     }
 
+    override func performClose(_ sender: Any?) {
+        cancelOperation(sender)
+    }
+
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
             cancelOperation(nil)
@@ -169,8 +158,8 @@ private final class TranslationModalChromeView: NSView {
     }
 
     private func updateLayerStyle() {
-        layer?.backgroundColor = TranslationModalPanelStyle.whiteBackplateColor.cgColor
-        layer?.borderColor = NSColor(calibratedWhite: 0.0, alpha: 0.08).cgColor
+        layer?.backgroundColor = TranslationTheme.appKitGlassPanelFill(for: effectiveAppearance).cgColor
+        layer?.borderColor = TranslationTheme.appKitGlassHairline(for: effectiveAppearance).cgColor
     }
 }
 

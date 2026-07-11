@@ -20,6 +20,8 @@ extension AppDelegate {
 
     @objc func openTranslationWindowAction() {
         clipboardTranslation.showTranslationWindow(anchorWindow: nil)
+        translationActivityStatus = .ready
+        refreshStatus()
     }
 
     @objc func toggleClipboardTranslationAction(_ sender: NSMenuItem) {
@@ -60,16 +62,19 @@ extension AppDelegate {
     }
 
     @objc func testTranslationAIConnectionAction() {
+        translationActivityStatus = .testingProvider
         statusItemText.title = Self.statusTitle("Testing AI provider...")
         Task {
             do {
                 let summary = try await aiService.testConnection()
                 await MainActor.run {
+                    self.translationActivityStatus = .providerReady(summary)
                     self.statusItemText.title = Self.statusTitle("AI provider ready: %@", summary)
                     self.rebuildTranslationMenu()
                 }
             } catch {
                 await MainActor.run {
+                    self.translationActivityStatus = .providerFailed
                     self.statusItemText.title = Self.statusTitle("AI provider failed")
                     self.showError(error.localizedDescription)
                 }

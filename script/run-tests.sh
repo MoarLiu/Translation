@@ -1,27 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+APP_NAME="Translation"
+BUNDLE_ID="com.crazyjal.translation"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/script/version.env"
-BUILD_DIR="$ROOT_DIR/.build/test-bin"
-TEST_BUNDLE="$BUILD_DIR/arm64-apple-macosx/debug/TranslationPackageTests.xctest"
-TEST_BINARY="$TEST_BUNDLE/Contents/MacOS/TranslationPackageTests"
+source "$ROOT_DIR/script/common.sh"
 
-assert_macos_minos() {
-  local binary="$1"
-  local minos
+require_swift_6_toolchain
 
-  minos="$(xcrun vtool -show-build "$binary" | awk '/minos/ { print $2; exit }')"
-  if [[ "$minos" != "$MIN_SYSTEM_VERSION" ]]; then
-    echo "error: $binary has Mach-O minos $minos; expected $MIN_SYSTEM_VERSION" >&2
-    exit 1
-  fi
-}
+SCRATCH_PATH="$ROOT_DIR/.build/tests/$SWIFTC_TARGET"
+TARGET_ARCH="${SWIFTC_TARGET%%-*}"
+FOUND_TEST_BINARY=0
+TESTING_FRAMEWORK_PARENT="$(find_testing_framework_parent || true)"
+TESTING_LIBRARY_PARENT="$(find_testing_library_parent || true)"
+TESTING_MACRO_PLUGIN_PARENT="$(find_testing_macro_plugin_parent || true)"
+[[ -n "$TESTING_FRAMEWORK_PARENT" ]] || translation_error "Testing.framework was not found in the selected Swift 6 toolchain"
+[[ -n "$TESTING_LIBRARY_PARENT" ]] || translation_error "lib_TestingInterop.dylib was not found in the selected Swift 6 toolchain"
+[[ -n "$TESTING_MACRO_PLUGIN_PARENT" ]] || translation_error "libTestingMacros.dylib was not found in the selected Swift 6 toolchain"
 
-mkdir -p "$BUILD_DIR"
+TRANSLATION_SUPPRESS_PERSISTENCE_ALERTS=1 \
+DYLD_FRAMEWORK_PATH="$TESTING_FRAMEWORK_PARENT${DYLD_FRAMEWORK_PATH:+:$DYLD_FRAMEWORK_PATH}" \
+DYLD_LIBRARY_PATH="$TESTING_LIBRARY_PARENT${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
+swift test \
+  --scratch-path "$SCRATCH_PATH" \
+  --triple "$SWIFTC_TARGET" \
+  -Xswiftc -F \
+  -Xswiftc "$TESTING_FRAMEWORK_PARENT" \
+  -Xswiftc -plugin-path \
+  -Xswiftc "$TESTING_MACRO_PLUGIN_PARENT" \
+  -Xlinker -rpath \
+  -Xlinker "$TESTING_FRAMEWORK_PARENT" \
+  -Xlinker -rpath \
+  -Xlinker "$TESTING_LIBRARY_PARENT"
 
-swift test --build-path "$BUILD_DIR"
+# SwiftPM's bundle path includes the host/target triple and has changed across
+# toolchain versions. Discover the actual generated xctest executable instead
+# of assuming an arm64-only directory layout.
+while IFS= read -r -d '' test_binary; do
+  [[ -x "$test_binary" ]] || continue
+  FOUND_TEST_BINARY=1
+  assert_binary_archs "$test_binary" "$TARGET_ARCH"
+done < <(find "$SCRATCH_PATH" -type f -path '*.xctest/Contents/MacOS/*' -print0)
 
-if [[ -x "$TEST_BINARY" ]]; then
-  assert_macos_minos "$TEST_BINARY"
-fi
+[[ "$FOUND_TEST_BINARY" -eq 1 ]] || translation_error "SwiftPM test executable was not found under $SCRATCH_PATH"

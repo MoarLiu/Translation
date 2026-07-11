@@ -13,6 +13,106 @@ enum TranslationAccessibilityPermission {
     }
 }
 
+enum TranslationScreenCoordinateConverter {
+    static func appKitPoint(
+        fromAccessibilityPoint point: CGPoint,
+        cgDisplayBounds: CGRect,
+        appKitScreenFrame: CGRect
+    ) -> CGPoint {
+        guard cgDisplayBounds.width > 0, cgDisplayBounds.height > 0 else {
+            return point
+        }
+
+        let horizontalProgress = (point.x - cgDisplayBounds.minX) / cgDisplayBounds.width
+        let verticalProgress = (point.y - cgDisplayBounds.minY) / cgDisplayBounds.height
+        return CGPoint(
+            x: appKitScreenFrame.minX + horizontalProgress * appKitScreenFrame.width,
+            y: appKitScreenFrame.maxY - verticalProgress * appKitScreenFrame.height
+        )
+    }
+
+    static func appKitPoint(fromAccessibilityPoint point: CGPoint) -> CGPoint? {
+        guard let geometry = displayGeometry(containingAccessibilityPoint: point) else {
+            return nil
+        }
+        return appKitPoint(
+            fromAccessibilityPoint: point,
+            cgDisplayBounds: geometry.cgBounds,
+            appKitScreenFrame: geometry.screen.frame
+        )
+    }
+
+    static func appKitAnchor(fromAccessibilityBounds bounds: CGRect, downwardOffset: CGFloat = 10) -> CGPoint? {
+        guard let geometry = displayGeometry(
+            containingAccessibilityPoint: CGPoint(x: bounds.midX, y: bounds.midY)
+        ) else {
+            return nil
+        }
+        let screenFrame = geometry.screen.frame
+        let convertedPoint = appKitPoint(
+            fromAccessibilityPoint: CGPoint(x: bounds.midX, y: bounds.maxY + downwardOffset),
+            cgDisplayBounds: geometry.cgBounds,
+            appKitScreenFrame: screenFrame
+        )
+        return CGPoint(
+            x: min(max(convertedPoint.x, screenFrame.minX + 1), screenFrame.maxX - 1),
+            y: min(max(convertedPoint.y, screenFrame.minY + 1), screenFrame.maxY - 1)
+        )
+    }
+
+    static func clampedPanelOrigin(
+        near anchor: CGPoint,
+        panelSize: CGSize,
+        visibleFrame: CGRect,
+        margin: CGFloat = 6
+    ) -> CGPoint {
+        let preferredOrigin = CGPoint(
+            x: anchor.x + 10,
+            y: anchor.y - panelSize.height - 10
+        )
+        let minimumX = visibleFrame.minX + margin
+        let minimumY = visibleFrame.minY + margin
+        let maximumX = max(minimumX, visibleFrame.maxX - panelSize.width - margin)
+        let maximumY = max(minimumY, visibleFrame.maxY - panelSize.height - margin)
+        return CGPoint(
+            x: min(max(preferredOrigin.x, minimumX), maximumX),
+            y: min(max(preferredOrigin.y, minimumY), maximumY)
+        )
+    }
+
+    static func screen(containingAppKitPoint point: CGPoint) -> NSScreen? {
+        NSScreen.screens.first { $0.frame.containsInclusive(point) }
+    }
+
+    private static func currentDisplayGeometries() -> [(screen: NSScreen, cgBounds: CGRect)] {
+        NSScreen.screens.compactMap { screen in
+            guard
+                let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else {
+                return nil
+            }
+            let displayID = CGDirectDisplayID(number.uint32Value)
+            let bounds = CGDisplayBounds(displayID)
+            guard !bounds.isNull, !bounds.isEmpty else {
+                return nil
+            }
+            return (screen: screen, cgBounds: bounds)
+        }
+    }
+
+    private static func displayGeometry(
+        containingAccessibilityPoint point: CGPoint
+    ) -> (screen: NSScreen, cgBounds: CGRect)? {
+        currentDisplayGeometries().first { $0.cgBounds.containsInclusive(point) }
+    }
+}
+
+private extension CGRect {
+    func containsInclusive(_ point: CGPoint) -> Bool {
+        point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY
+    }
+}
+
 struct TranslationSelectionSnapshot: Equatable {
     let text: String
     let anchor: CGPoint
@@ -574,7 +674,7 @@ private final class TranslationSelectionReader {
             return nil
         }
 
-        return CGPoint(x: rect.midX, y: rect.maxY + 10)
+        return TranslationScreenCoordinateConverter.appKitAnchor(fromAccessibilityBounds: rect)
     }
 
     private func boundsAnchor(for range: CFTypeRef, in element: AXUIElement, attribute: CFString) -> CGPoint? {
@@ -594,7 +694,7 @@ private final class TranslationSelectionReader {
             return nil
         }
 
-        return CGPoint(x: rect.midX, y: rect.maxY + 10)
+        return TranslationScreenCoordinateConverter.appKitAnchor(fromAccessibilityBounds: rect)
     }
 
     private func rect(from value: CFTypeRef) -> CGRect? {

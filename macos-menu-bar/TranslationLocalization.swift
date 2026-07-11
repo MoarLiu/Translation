@@ -1,20 +1,30 @@
 import Foundation
 
 enum TranslationL10n {
-    private static let bundle: Bundle = {
-        findResourceBundle() ?? .main
-    }()
-
-    private static let resourceBundleDirectoryName = "Translation_TranslationCore.bundle"
+    private static var resourceRootOverride: URL?
 
     static func text(_ key: String) -> String {
-        text(key, in: bundle)
+        text(key, in: .main)
     }
 
     static func text(_ key: String, localeIdentifier: String) -> String {
-        guard
-            let path = bundle.path(forResource: localeIdentifier, ofType: "lproj"),
-            let localizedBundle = Bundle(path: path)
+        let bundle = Bundle.main
+        let resolvedIdentifier = bundle.localizations.first {
+            $0.caseInsensitiveCompare(localeIdentifier) == .orderedSame
+        } ?? localeIdentifier
+        let root = resourceRootOverride ?? bundle.resourceURL
+        guard let root else {
+            return key
+        }
+        let localizationDirectory = ((try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: nil
+        )) ?? []).first { url in
+            url.pathExtension.caseInsensitiveCompare("lproj") == .orderedSame
+                && url.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(resolvedIdentifier) == .orderedSame
+        }
+        guard let localizationDirectory,
+              let localizedBundle = Bundle(url: localizationDirectory)
         else {
             return key
         }
@@ -29,41 +39,7 @@ enum TranslationL10n {
         bundle.localizedString(forKey: key, value: key, table: nil)
     }
 
-    private static func findResourceBundle() -> Bundle? {
-        var candidates: [URL] = []
-
-        if let resourceURL = Bundle.main.resourceURL {
-            candidates.append(resourceURL.appendingPathComponent(resourceBundleDirectoryName))
-        }
-        candidates.append(Bundle.main.bundleURL.appendingPathComponent(resourceBundleDirectoryName))
-
-        if let executableURL = Bundle.main.executableURL {
-            var directory = executableURL.deletingLastPathComponent()
-            for _ in 0..<8 {
-                candidates.append(directory.appendingPathComponent(resourceBundleDirectoryName))
-                candidates.append(directory.appendingPathComponent("Resources").appendingPathComponent(resourceBundleDirectoryName))
-                directory.deleteLastPathComponent()
-            }
-        }
-
-        for bundle in Bundle.allBundles + Bundle.allFrameworks {
-            if let resourceURL = bundle.resourceURL {
-                candidates.append(resourceURL.appendingPathComponent(resourceBundleDirectoryName))
-            }
-            candidates.append(bundle.bundleURL.appendingPathComponent(resourceBundleDirectoryName))
-        }
-
-        var seen = Set<String>()
-        for candidate in candidates {
-            let path = candidate.standardizedFileURL.path
-            guard seen.insert(path).inserted else {
-                continue
-            }
-            if let bundle = Bundle(url: candidate) {
-                return bundle
-            }
-        }
-
-        return nil
+    static func setResourceRootForTesting(_ url: URL?) {
+        resourceRootOverride = url
     }
 }

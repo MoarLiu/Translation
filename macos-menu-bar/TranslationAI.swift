@@ -45,6 +45,10 @@ final class ClipboardTranslationFeature {
     }
 
     var isSelectionEnabled: Bool {
+        Self.savedSelectionEnabled
+    }
+
+    var isSelectionMonitorRunning: Bool {
         selectionMonitor.isRunning
     }
 
@@ -88,10 +92,12 @@ final class ClipboardTranslationFeature {
     }
 
     func refreshSelectionPopupState() {
-        guard Self.savedSelectionEnabled else {
+        guard Self.savedSelectionEnabled, TranslationAccessibilityPermission.isTrusted else {
+            selectionMonitor.stop()
+            floatingButton?.close()
             return
         }
-        if TranslationAccessibilityPermission.isTrusted, !selectionMonitor.isRunning {
+        if !selectionMonitor.isRunning {
             selectionMonitor.start()
         }
     }
@@ -104,20 +110,17 @@ final class ClipboardTranslationFeature {
     }
 
     func translateClipboardNow() {
-        let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !text.isEmpty else {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showEmptyTranslationWindow(message: TranslationL10n.text("Clipboard does not contain text."))
             return
         }
         showTranslationWindow(text: text, source: .clipboard)
     }
 
-    func showTranslationWindow(anchorWindow: NSWindow?) {
-        if let text = NSPasteboard.general.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            showTranslationWindow(text: text, source: .clipboard)
-        } else {
-            translationWindowController.showEmpty()
-        }
+    func showTranslationWindow(anchorWindow _: NSWindow?) {
+        configureTranslationCallbacks()
+        translationWindowController.showEmpty()
     }
 
     private func checkClipboard() {
@@ -139,7 +142,7 @@ final class ClipboardTranslationFeature {
 
     private func shouldOfferTranslation(for text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2, trimmed.count <= 8_000 else {
+        guard trimmed.count >= 2, text.utf8.count <= TranslationAIService.maximumInputBytes else {
             return false
         }
         guard trimmed.rangeOfCharacter(from: .letters) != nil else {
@@ -164,14 +167,27 @@ final class ClipboardTranslationFeature {
 
     private func showTranslationWindow(text: String, source: TranslationAIInputSource) {
         floatingButton?.close()
-        translationWindowController.onTranslationStarted = onTranslationStarted
-        translationWindowController.onTranslationCompleted = onTranslationCompleted
-        translationWindowController.onTranslationFinished = onTranslationFinished
+        configureTranslationCallbacks()
         translationWindowController.show(sourceText: text, source: source)
     }
 
     private func showEmptyTranslationWindow(message: String) {
+        configureTranslationCallbacks()
         translationWindowController.showEmpty(message: message)
+    }
+
+    private func configureTranslationCallbacks() {
+        translationWindowController.onTranslationStarted = onTranslationStarted
+        translationWindowController.onTranslationCompleted = onTranslationCompleted
+        translationWindowController.onTranslationFinished = onTranslationFinished
+    }
+
+    func shutdown() {
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
+        selectionMonitor.stop()
+        floatingButton?.close()
+        translationWindowController.closeWindow()
     }
 
     func flushHistory() {
@@ -201,8 +217,18 @@ private final class TranslationFloatingButtonController {
     func show() {
         let width: CGFloat = 126
         let height: CGFloat = 38
+        let panelSize = CGSize(width: width, height: height)
+        let targetScreen = TranslationScreenCoordinateConverter.screen(containingAppKitPoint: anchor)
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visibleFrame = targetScreen?.visibleFrame ?? NSRect(origin: anchor, size: panelSize)
+        let origin = TranslationScreenCoordinateConverter.clampedPanelOrigin(
+            near: anchor,
+            panelSize: panelSize,
+            visibleFrame: visibleFrame
+        )
         let panel = NSPanel(
-            contentRect: NSRect(x: anchor.x + 10, y: anchor.y - height - 10, width: width, height: height),
+            contentRect: NSRect(origin: origin, size: panelSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -275,6 +301,7 @@ private final class TranslationWindowController {
 
     func show(sourceText: String, source: TranslationAIInputSource) {
         ensurePanel()
+        installCloseHandler()
         viewModel.sourceText = sourceText
         viewModel.inputSource = source
         panel?.makeKeyAndOrderFront(nil)
@@ -284,6 +311,7 @@ private final class TranslationWindowController {
 
     func showEmpty(message: String = "") {
         ensurePanel()
+        installCloseHandler()
         viewModel.showEmpty(message: message)
         panel?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -291,6 +319,11 @@ private final class TranslationWindowController {
 
     func flushHistory() {
         historyStore.flush()
+    }
+
+    func closeWindow() {
+        viewModel.cancelCurrentTranslation(clearTranslatedText: false)
+        panel?.close()
     }
 
     private func bindCallbacks() {
@@ -310,23 +343,46 @@ private final class TranslationWindowController {
         )
         panel.becomesKeyOnlyIfNeeded = false
         panel.collectionBehavior = [.managed, .fullScreenAuxiliary]
-        let hostingView = TranslationInteractiveHostingView(rootView: TranslationWindowView(viewModel: viewModel))
+        let hostingView = TranslationInteractiveHostingView(
+            rootView: TranslationWindowView(viewModel: viewModel) { [weak self] in
+                self?.closeWindow()
+            }
+        )
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         TranslationModalPanelStyle.installGlassContent(hostingView, in: panel)
         panel.center()
         self.panel = panel
     }
+
+    private func installCloseHandler() {
+        guard let panel else {
+            return
+        }
+        TranslationModalPanelStyle.installModalCancelHandler({ [weak self] in
+            self?.closeWindow()
+        }, in: panel)
+    }
 }
 
-private final class TranslationViewModel: ObservableObject {
-    @Published var sourceText = ""
+final class TranslationViewModel: ObservableObject {
+    static let historyEnabledDefaultsKey = "Translation.HistoryEnabled"
+
+    @Published var sourceText = "" {
+        didSet {
+            guard oldValue != sourceText else {
+                return
+            }
+            cancelCurrentTranslation(clearTranslatedText: true)
+        }
+    }
     @Published var translatedText = ""
     @Published var providerName = TranslationL10n.text("Translation AI")
     @Published var sourceLanguageLabel = TranslationL10n.text("Auto Detect")
     @Published var inputSource: TranslationAIInputSource = .manual
     @Published var isLoading = false
     @Published var history: [TranslationHistoryRecord]
+    @Published private(set) var isHistoryEnabled: Bool
 
     var onStarted: (() -> Void)?
     var onCompleted: (() -> Void)?
@@ -334,27 +390,37 @@ private final class TranslationViewModel: ObservableObject {
 
     private let aiService: TranslationAIService
     private let historyStore: TranslationHistoryStore
+    private let userDefaults: UserDefaults
     private var currentTask: Task<Void, Never>?
     private var currentRequestID = UUID()
 
-    init(aiService: TranslationAIService, historyStore: TranslationHistoryStore) {
+    init(
+        aiService: TranslationAIService,
+        historyStore: TranslationHistoryStore,
+        userDefaults: UserDefaults = .standard
+    ) {
         self.aiService = aiService
         self.historyStore = historyStore
+        self.userDefaults = userDefaults
         history = historyStore.load()
+        isHistoryEnabled = userDefaults.object(forKey: Self.historyEnabledDefaultsKey) as? Bool ?? true
     }
 
     func translate() {
-        let text = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
+        let text = sourceText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             translatedText = TranslationL10n.text("Enter or copy text to translate.")
             return
         }
 
-        currentTask?.cancel()
+        cancelCurrentTranslation(clearTranslatedText: false)
         let requestID = UUID()
         currentRequestID = requestID
-        providerName = aiService.providerDisplayName()
-        sourceLanguageLabel = Self.languageLabel(for: text)
+        let requestProviderName = aiService.providerDisplayName()
+        let requestLanguageLabel = Self.languageLabel(for: text)
+        let requestInputSource = inputSource
+        providerName = requestProviderName
+        sourceLanguageLabel = requestLanguageLabel
         translatedText = ""
         isLoading = true
         onStarted?()
@@ -368,14 +434,25 @@ private final class TranslationViewModel: ObservableObject {
                         return
                     }
                     self.translatedText = result
-                    self.saveHistory(sourceText: text, translatedText: result)
+                    self.saveHistory(
+                        sourceText: text,
+                        translatedText: result,
+                        providerName: requestProviderName,
+                        sourceLanguageLabel: requestLanguageLabel,
+                        inputSource: requestInputSource
+                    )
                     self.isLoading = false
                     self.currentTask = nil
                     self.onCompleted?()
                     self.onFinished?()
                 }
             } catch is CancellationError {
-                return
+                await MainActor.run {
+                    guard self.currentRequestID == requestID else {
+                        return
+                    }
+                    self.finishCancelledRequest(requestID: requestID)
+                }
             } catch {
                 await MainActor.run {
                     guard self.currentRequestID == requestID else {
@@ -391,22 +468,40 @@ private final class TranslationViewModel: ObservableObject {
     }
 
     func copyResult() {
-        let result = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !result.isEmpty else {
+        let result = translatedText
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(result, forType: .string)
     }
 
-    func clear() {
+    func updateSourceText(_ text: String) {
+        sourceText = text
+        inputSource = .manual
+    }
+
+    func cancelCurrentTranslation(clearTranslatedText: Bool = false) {
+        let wasLoading = isLoading
         currentTask?.cancel()
         currentTask = nil
         currentRequestID = UUID()
+        isLoading = false
+        if clearTranslatedText {
+            translatedText = ""
+        }
+        if wasLoading {
+            onFinished?()
+        }
+    }
+
+    func clear() {
+        cancelCurrentTranslation(clearTranslatedText: false)
         sourceText = ""
         translatedText = ""
         inputSource = .manual
-        isLoading = false
+        providerName = aiService.providerDisplayName()
+        sourceLanguageLabel = TranslationL10n.text("Auto Detect")
     }
 
     func showEmpty(message: String = "") {
@@ -417,6 +512,7 @@ private final class TranslationViewModel: ObservableObject {
     }
 
     func loadHistory(_ record: TranslationHistoryRecord) {
+        cancelCurrentTranslation(clearTranslatedText: false)
         sourceText = record.sourceText
         translatedText = record.translatedText
         providerName = record.providerName
@@ -424,7 +520,38 @@ private final class TranslationViewModel: ObservableObject {
         inputSource = record.inputSource
     }
 
-    private func saveHistory(sourceText: String, translatedText: String) {
+    func setHistoryEnabled(_ enabled: Bool) {
+        guard isHistoryEnabled != enabled else {
+            return
+        }
+        isHistoryEnabled = enabled
+        userDefaults.set(enabled, forKey: Self.historyEnabledDefaultsKey)
+    }
+
+    func clearHistory() {
+        history = []
+        historyStore.save([])
+    }
+
+    func deleteHistory(id: UUID) {
+        let updatedHistory = history.filter { $0.id != id }
+        guard updatedHistory.count != history.count else {
+            return
+        }
+        history = updatedHistory
+        historyStore.save(history)
+    }
+
+    private func saveHistory(
+        sourceText: String,
+        translatedText: String,
+        providerName: String,
+        sourceLanguageLabel: String,
+        inputSource: TranslationAIInputSource
+    ) {
+        guard isHistoryEnabled else {
+            return
+        }
         let record = TranslationHistoryRecord(
             sourceText: String(sourceText.prefix(40_000)),
             translatedText: String(translatedText.prefix(40_000)),
@@ -435,6 +562,16 @@ private final class TranslationViewModel: ObservableObject {
         history.insert(record, at: 0)
         history = Array(history.prefix(300))
         historyStore.save(history)
+    }
+
+    private func finishCancelledRequest(requestID: UUID) {
+        guard currentRequestID == requestID else {
+            return
+        }
+        currentTask = nil
+        currentRequestID = UUID()
+        isLoading = false
+        onFinished?()
     }
 
     private static func languageLabel(for text: String) -> String {
@@ -453,6 +590,7 @@ private final class TranslationViewModel: ObservableObject {
 
 private struct TranslationWindowView: View {
     @ObservedObject var viewModel: TranslationViewModel
+    let closeWindow: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -506,14 +644,46 @@ private struct TranslationWindowView: View {
                     .scaleEffect(0.75)
             }
 
+            Menu {
+                Button {
+                    viewModel.setHistoryEnabled(!viewModel.isHistoryEnabled)
+                } label: {
+                    Label(
+                        TranslationL10n.text(viewModel.isHistoryEnabled ? "Disable History" : "Enable History"),
+                        systemImage: viewModel.isHistoryEnabled ? "checkmark.circle.fill" : "circle"
+                    )
+                }
+
+                if !viewModel.history.isEmpty {
+                    Divider()
+                    Button(role: .destructive) {
+                        viewModel.clearHistory()
+                    } label: {
+                        Label(TranslationL10n.text("Clear All History"), systemImage: "trash")
+                    }
+                }
+            } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .frame(width: 28, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help(TranslationL10n.text("History Settings"))
+
             Button {
                 viewModel.clear()
             } label: {
+                Label(TranslationL10n.text("Clear"), systemImage: "eraser")
+            }
+            .buttonStyle(TranslationGlassButtonStyle(tone: .neutral, minWidth: 76, height: 30))
+            .help(TranslationL10n.text("Clear"))
+
+            Button(action: closeWindow) {
                 Image(systemName: "xmark")
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .help(TranslationL10n.text("Clear"))
+            .help(TranslationL10n.text("Close Window"))
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -535,7 +705,10 @@ private struct TranslationWindowView: View {
                 .disabled(viewModel.isLoading || viewModel.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            TextEditor(text: $viewModel.sourceText)
+            TextEditor(text: Binding(
+                get: { viewModel.sourceText },
+                set: { viewModel.updateSourceText($0) }
+            ))
                 .font(.system(size: 14))
                 .padding(8)
                 .background(TranslationTheme.glassFieldFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -582,30 +755,44 @@ private struct TranslationWindowView: View {
 
     private var historyStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(viewModel.history.prefix(12)) { record in
-                    Button {
-                        viewModel.loadHistory(record)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(record.sourceText)
-                                .font(.system(size: 12, weight: .semibold))
-                                .lineLimit(1)
-                            Text(record.translatedText)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
+            LazyHStack(spacing: 10) {
+                ForEach(viewModel.history) { record in
+                    ZStack(alignment: .topTrailing) {
+                        Button {
+                            viewModel.loadHistory(record)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(record.sourceText)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .padding(.trailing, 22)
+                                Text(record.translatedText)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .frame(width: 180, height: 54, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(TranslationTheme.glassWhitewash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(TranslationTheme.glassHairline, lineWidth: 1)
+                            )
                         }
-                        .frame(width: 180, height: 54, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(TranslationTheme.glassWhitewash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(TranslationTheme.glassHairline, lineWidth: 1)
-                        )
+                        .buttonStyle(.plain)
+
+                        Button {
+                            viewModel.deleteHistory(id: record.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10, weight: .semibold))
+                                .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                        .help(TranslationL10n.text("Delete History Item"))
+                        .padding(4)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 16)

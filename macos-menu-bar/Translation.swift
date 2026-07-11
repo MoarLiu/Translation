@@ -35,18 +35,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var lastMenuRefreshAt = Date.distantPast
     let menuRefreshInterval: TimeInterval = 0.75
+    var translationActivityStatus: TranslationActivityStatus = .ready
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
         clipboardTranslation.onTranslationStarted = { [weak self] in
+            self?.translationActivityStatus = .translating
             self?.statusItemText.title = Self.statusTitle("Translating...")
         }
         clipboardTranslation.onTranslationCompleted = { [weak self] in
+            self?.translationActivityStatus = .translated
             self?.statusItemText.title = Self.statusTitle("Translation ready")
         }
         clipboardTranslation.onTranslationFinished = { [weak self] in
-            self?.refreshStatus()
+            guard let self, self.translationActivityStatus == .translating else {
+                return
+            }
+            self.translationActivityStatus = .ready
+            self.refreshStatus()
         }
 
         if ClipboardTranslationFeature.savedClipboardEnabled {
@@ -63,8 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        clipboardTranslation.stop()
-        clipboardTranslation.stopSelectionPopup()
+        clipboardTranslation.shutdown()
         clipboardTranslation.flushHistory()
     }
 
@@ -101,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     static func versionTitle() -> String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         if let build, !build.isEmpty {
             return "Translation \(version) (\(build))"
@@ -153,4 +159,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         image.accessibilityDescription = TranslationL10n.text("Translation")
         return image
     }
+}
+
+enum TranslationActivityStatus: Equatable {
+    case ready
+    case translating
+    case translated
+    case testingProvider
+    case providerReady(String)
+    case providerFailed
 }

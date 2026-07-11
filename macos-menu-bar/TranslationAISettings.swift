@@ -32,6 +32,16 @@ struct TranslationAISettingsSnapshot {
     var settings: TranslationAISettings
     var hasStoredAPIKey: Bool
 
+    func requiresNewAPIKey(for proposedBaseURL: String) -> Bool {
+        guard
+            let currentOrigin = try? TranslationProviderBaseURLPolicy.validate(settings.baseURL).originIdentifier,
+            let proposedOrigin = try? TranslationProviderBaseURLPolicy.validate(proposedBaseURL).originIdentifier
+        else {
+            return true
+        }
+        return currentOrigin != proposedOrigin
+    }
+
     var menuSummary: String {
         let name = settings.providerName.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -56,6 +66,7 @@ enum TranslationAISettingsError: LocalizedError {
     case invalidBaseURL(String)
     case missingModel
     case missingAPIKey
+    case apiKeyRequiredForProviderChange
     case corruptSettings(URL)
 
     var errorDescription: String? {
@@ -68,6 +79,8 @@ enum TranslationAISettingsError: LocalizedError {
             return TranslationL10n.text("Translation AI is missing a model.")
         case .missingAPIKey:
             return TranslationL10n.text("Translation AI is missing an API Key. Open AI Settings and paste a key first.")
+        case .apiKeyRequiredForProviderChange:
+            return TranslationL10n.text("Paste a new API Key when changing the provider origin.")
         case .corruptSettings(let url):
             return TranslationL10n.format("Translation AI settings are corrupt: %@", url.path)
         }
@@ -131,19 +144,30 @@ final class TranslationAISettingsStore {
         guard !baseURL.isEmpty else {
             throw TranslationAISettingsError.missingBaseURL
         }
-        guard (try? TranslationProviderBaseURLPolicy.validate(baseURL)) != nil else {
+        guard let baseURLValidation = try? TranslationProviderBaseURLPolicy.validate(baseURL) else {
             throw TranslationAISettingsError.invalidBaseURL(baseURL)
         }
         guard !model.isEmpty else {
             throw TranslationAISettingsError.missingModel
         }
 
+        let currentOrigin = try? TranslationProviderBaseURLPolicy.validate(current.baseURL).originIdentifier
+        let originChanged = currentOrigin != baseURLValidation.originIdentifier
+        if originChanged, apiKey.isEmpty {
+            throw TranslationAISettingsError.apiKeyRequiredForProviderChange
+        }
+
+        var settingsSecretReference = secretReference
+        var stagedSecretReference: String?
         if apiKey.isEmpty {
             guard try hasAPIKey(reference: secretReference) else {
                 throw TranslationAISettingsError.missingAPIKey
             }
         } else {
-            try credentialStore.saveSecret(apiKey, reference: secretReference)
+            let newReference = Self.makeSecretReference()
+            try credentialStore.saveSecret(apiKey, reference: newReference)
+            settingsSecretReference = newReference
+            stagedSecretReference = newReference
         }
 
         let settings = TranslationAISettings(
@@ -151,9 +175,20 @@ final class TranslationAISettingsStore {
             providerName: providerName.isEmpty ? TranslationAISettings.default.providerName : providerName,
             baseURL: baseURL,
             model: model,
-            secretReference: secretReference
+            secretReference: settingsSecretReference
         )
-        try save(settings)
+        do {
+            try save(settings)
+        } catch {
+            if let stagedSecretReference {
+                try? credentialStore.delete(reference: stagedSecretReference)
+            }
+            throw error
+        }
+
+        if stagedSecretReference != nil, secretReference != settingsSecretReference {
+            try? credentialStore.delete(reference: secretReference)
+        }
     }
 
     func providerConfiguration() throws -> TranslationAIProviderConfiguration {
@@ -205,12 +240,36 @@ final class TranslationAISettingsStore {
 
     private func load() throws -> TranslationAISettings {
         guard fileManager.fileExists(atPath: url.path) else {
-            return .default
+            var unconfiguredSettings = TranslationAISettings.default
+            unconfiguredSettings.secretReference = Self.makeSecretReference()
+            return unconfiguredSettings
         }
+        let data: Data
         do {
-            return try decoder.decode(TranslationAISettings.self, from: Data(contentsOf: url))
+            data = try Data(contentsOf: url)
         } catch {
             throw TranslationAISettingsError.corruptSettings(url)
+        }
+
+        do {
+            return try decoder.decode(TranslationAISettings.self, from: data)
+        } catch {
+            do {
+                let backupURL = try TranslationPersistenceRecovery.quarantineCorruptFile(
+                    at: url,
+                    fileManager: fileManager
+                )
+                var recoveredSettings = TranslationAISettings.default
+                recoveredSettings.secretReference = Self.makeSecretReference()
+                try save(recoveredSettings)
+                TranslationPersistenceAlert.reportCorruptFileRecovery(
+                    context: TranslationL10n.text("Translation AI Settings"),
+                    backupURL: backupURL
+                )
+                return recoveredSettings
+            } catch {
+                throw TranslationAISettingsError.corruptSettings(url)
+            }
         }
     }
 
@@ -219,13 +278,18 @@ final class TranslationAISettingsStore {
         try encoder.encode(settings).write(to: url, options: .atomic)
         try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
+
+    private static func makeSecretReference() -> String {
+        "translation-ai-api-key-\(UUID().uuidString.lowercased())"
+    }
 }
 
 enum TranslationAISettingsPanel {
     static func run(snapshot: TranslationAISettingsSnapshot) -> TranslationAISettingsInput? {
         var result: TranslationAISettingsInput?
+        let form = TranslationAISettingsFormModel(snapshot: snapshot)
         let response = TranslationGlassModalHost.runModal(width: 520, fallbackHeight: 470, title: TranslationL10n.text("Translation AI Settings")) {
-            TranslationAISettingsPanelView(snapshot: snapshot) { input in
+            TranslationAISettingsPanelView(snapshot: snapshot, form: form) { input in
                 result = input
                 NSApp.stopModal(withCode: .OK)
             } onCancel: {
@@ -236,30 +300,29 @@ enum TranslationAISettingsPanel {
     }
 }
 
+private final class TranslationAISettingsFormModel: ObservableObject {
+    @Published var providerName: String
+    @Published var baseURL: String
+    @Published var model: String
+    @Published var apiKey: String
+    @Published var statusMessage: String
+    @Published var statusTone: TranslationFormStatusTone
+
+    init(snapshot: TranslationAISettingsSnapshot) {
+        providerName = snapshot.settings.providerName
+        baseURL = snapshot.settings.baseURL
+        model = snapshot.settings.model
+        apiKey = ""
+        statusMessage = ""
+        statusTone = .neutral
+    }
+}
+
 private struct TranslationAISettingsPanelView: View {
     let snapshot: TranslationAISettingsSnapshot
+    @ObservedObject var form: TranslationAISettingsFormModel
     let onSave: (TranslationAISettingsInput) -> Void
     let onCancel: () -> Void
-
-    @State private var providerName: String
-    @State private var baseURL: String
-    @State private var model: String
-    @State private var apiKey = ""
-    @State private var statusMessage = ""
-    @State private var statusTone: TranslationFormStatusTone = .neutral
-
-    init(
-        snapshot: TranslationAISettingsSnapshot,
-        onSave: @escaping (TranslationAISettingsInput) -> Void,
-        onCancel: @escaping () -> Void
-    ) {
-        self.snapshot = snapshot
-        self.onSave = onSave
-        self.onCancel = onCancel
-        _providerName = State(initialValue: snapshot.settings.providerName)
-        _baseURL = State(initialValue: snapshot.settings.baseURL)
-        _model = State(initialValue: snapshot.settings.model)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -271,32 +334,41 @@ private struct TranslationAISettingsPanelView: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 field(TranslationL10n.text("Provider Name")) {
-                    TextField(TranslationL10n.text("Translation AI"), text: $providerName)
+                    TextField(TranslationL10n.text("Translation AI"), text: $form.providerName)
                         .textFieldStyle(.roundedBorder)
                 }
                 field(TranslationL10n.text("API Base URL")) {
-                    TextField("https://api.openai.com/v1", text: $baseURL)
+                    TextField("https://api.openai.com/v1", text: $form.baseURL)
                         .textFieldStyle(.roundedBorder)
                 }
+                if let warning = TranslationProviderBaseURLPolicy.warningMessage(for: form.baseURL) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(warning)
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
                 field(TranslationL10n.text("Model")) {
-                    TextField("gpt-4o-mini", text: $model)
+                    TextField("gpt-4o-mini", text: $form.model)
                         .textFieldStyle(.roundedBorder)
                 }
                 field(TranslationL10n.text("API Key")) {
                     SecureField(
-                        snapshot.hasStoredAPIKey
+                        snapshot.hasStoredAPIKey && !requiresNewAPIKey
                             ? TranslationL10n.text("Leave blank to keep stored key")
                             : TranslationL10n.text("Paste API key"),
-                        text: $apiKey
+                        text: $form.apiKey
                     )
                     .textFieldStyle(.roundedBorder)
                 }
             }
 
-            if !statusMessage.isEmpty {
-                Text(statusMessage)
+            if !form.statusMessage.isEmpty {
+                Text(form.statusMessage)
                     .font(.system(size: 12))
-                    .foregroundStyle(statusTone.color)
+                    .foregroundStyle(form.statusTone.color)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -313,6 +385,10 @@ private struct TranslationAISettingsPanelView: View {
         .padding(22)
     }
 
+    private var requiresNewAPIKey: Bool {
+        snapshot.requiresNewAPIKey(for: form.baseURL)
+    }
+
     @ViewBuilder
     private func field<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -322,9 +398,9 @@ private struct TranslationAISettingsPanelView: View {
     }
 
     private func submit() {
-        let trimmedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedAPIKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBaseURL = form.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = form.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAPIKey = form.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmedBaseURL.isEmpty else {
             setStatus(TranslationL10n.text("Fill API Base URL before saving."), .error)
@@ -338,13 +414,17 @@ private struct TranslationAISettingsPanelView: View {
             setStatus(TranslationL10n.text("Fill Model before saving."), .error)
             return
         }
+        guard !snapshot.requiresNewAPIKey(for: trimmedBaseURL) || !trimmedAPIKey.isEmpty else {
+            setStatus(TranslationL10n.text("Paste a new API Key when changing the provider origin."), .error)
+            return
+        }
         guard snapshot.hasStoredAPIKey || !trimmedAPIKey.isEmpty else {
             setStatus(TranslationL10n.text("Paste API Key before saving."), .error)
             return
         }
 
         onSave(TranslationAISettingsInput(
-            providerName: providerName,
+            providerName: form.providerName,
             baseURL: trimmedBaseURL,
             model: trimmedModel,
             apiKey: trimmedAPIKey
@@ -352,7 +432,7 @@ private struct TranslationAISettingsPanelView: View {
     }
 
     private func setStatus(_ message: String, _ tone: TranslationFormStatusTone) {
-        statusMessage = message
-        statusTone = tone
+        form.statusMessage = message
+        form.statusTone = tone
     }
 }

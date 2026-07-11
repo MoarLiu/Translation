@@ -48,6 +48,8 @@ final class TranslationHistoryStore {
     private let encoder: JSONEncoder
     private let decoder = JSONDecoder()
     private let saveQueue = DispatchQueue(label: "translation.history", qos: .utility)
+    private let stateLock = NSLock()
+    private var saveBlockedByUnreadableHistory = false
 
     private var historyURL: URL {
         TranslationDataRoot.currentURL(environment: environment)
@@ -65,26 +67,62 @@ final class TranslationHistoryStore {
     }
 
     func load() -> [TranslationHistoryRecord] {
-        guard
-            fileManager.fileExists(atPath: historyURL.path),
-            let data = try? Data(contentsOf: historyURL),
-            !data.isEmpty
-        else {
+        guard fileManager.fileExists(atPath: historyURL.path) else {
+            setSaveBlocked(false)
+            return []
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: historyURL)
+        } catch {
+            setSaveBlocked(true)
+            TranslationPersistenceAlert.reportLoadFailure(
+                context: TranslationL10n.text("Translation History"),
+                error: error
+            )
             return []
         }
 
         if let payload = try? decoder.decode(Payload.self, from: data) {
+            setSaveBlocked(false)
             return Array(payload.records.prefix(maxStoredRecords))
         }
 
         if let records = try? decoder.decode([TranslationHistoryRecord].self, from: data) {
+            setSaveBlocked(false)
             return Array(records.prefix(maxStoredRecords))
         }
 
+        do {
+            let backupURL = try TranslationPersistenceRecovery.quarantineCorruptFile(
+                at: historyURL,
+                fileManager: fileManager
+            )
+            setSaveBlocked(false)
+            TranslationPersistenceAlert.reportCorruptFileRecovery(
+                context: TranslationL10n.text("Translation History"),
+                backupURL: backupURL
+            )
+        } catch {
+            setSaveBlocked(true)
+            TranslationPersistenceAlert.reportLoadFailure(
+                context: TranslationL10n.text("Translation History"),
+                error: error
+            )
+        }
         return []
     }
 
     func save(_ records: [TranslationHistoryRecord]) {
+        guard !isSaveBlocked else {
+            TranslationPersistenceAlert.reportSaveFailure(
+                context: TranslationL10n.text("Translation History"),
+                error: TranslationHistoryPersistenceError.unreadableExistingFile
+            )
+            return
+        }
+
         let storedRecords = Array(records.prefix(maxStoredRecords))
         let targetURL = historyURL
         saveQueue.async { [fileManager, targetURL, encoder] in
@@ -101,5 +139,25 @@ final class TranslationHistoryStore {
 
     func flush() {
         saveQueue.sync {}
+    }
+
+    private var isSaveBlocked: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return saveBlockedByUnreadableHistory
+    }
+
+    private func setSaveBlocked(_ blocked: Bool) {
+        stateLock.lock()
+        saveBlockedByUnreadableHistory = blocked
+        stateLock.unlock()
+    }
+}
+
+private enum TranslationHistoryPersistenceError: LocalizedError {
+    case unreadableExistingFile
+
+    var errorDescription: String? {
+        TranslationL10n.text("The existing history file could not be read or preserved, so it was not overwritten.")
     }
 }

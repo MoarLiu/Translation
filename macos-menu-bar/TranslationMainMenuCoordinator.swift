@@ -47,7 +47,20 @@ final class TranslationMainMenuCoordinator {
     }
 
     func refreshStatus() {
-        app.statusItemText.title = AppDelegate.statusTitle("Ready")
+        switch app.translationActivityStatus {
+        case .ready:
+            app.statusItemText.title = AppDelegate.statusTitle("Ready")
+        case .translating:
+            app.statusItemText.title = AppDelegate.statusTitle("Translating...")
+        case .translated:
+            app.statusItemText.title = AppDelegate.statusTitle("Translation ready")
+        case .testingProvider:
+            app.statusItemText.title = AppDelegate.statusTitle("Testing AI provider...")
+        case .providerReady(let summary):
+            app.statusItemText.title = AppDelegate.statusTitle("AI provider ready: %@", summary)
+        case .providerFailed:
+            app.statusItemText.title = AppDelegate.statusTitle("AI provider failed")
+        }
         app.statusItem.button?.toolTip = TranslationL10n.text("Translation")
     }
 
