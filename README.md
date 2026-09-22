@@ -74,8 +74,8 @@ SWIFTC_TARGET=x86_64-apple-macosx12.0 ./script/build_and_run.sh --verify
 The release preflight runs the tests, builds both `arm64-apple-macosx12.0` and `x86_64-apple-macosx12.0` release binaries, combines them with `lipo`, and creates:
 
 ```text
-dist/Translation-1.1.0-macos-universal.dmg
-dist/Translation-1.1.0-macos-universal.dmg.sha256
+dist/Translation-1.1.1-macos-universal.dmg
+dist/Translation-1.1.1-macos-universal.dmg.sha256
 ```
 
 It then verifies the checksum, mounts the DMG read-only, and checks the app's version, build number, bundle identifier, minimum OS, exact architectures, and code signature. Packaging never stops a running app. `./script/package_dmg.sh` runs the same package checks and includes tests by default; `./script/verify_dmg.sh <path-to-dmg>` can revalidate an existing artifact.
@@ -105,4 +105,4 @@ GitHub Actions runs the complete universal preflight with ad-hoc signing. CI int
 
 ## Version
 
-Current version: `1.1.0`.
+Current version: `1.1.1`.

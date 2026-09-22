@@ -21,9 +21,15 @@ final class ClipboardTranslationFeature {
 
     private let aiService: TranslationAIService
     private let selectionMonitor = TranslationSelectionMonitor()
-    private lazy var translationWindowController = TranslationWindowController(aiService: aiService)
+    private lazy var translationWindowController: TranslationWindowController = {
+        let controller = TranslationWindowController(aiService: aiService)
+        controller.onResultCopied = { [weak self] changeCount in
+            self?.pasteboardChanges.markOwnWrite(changeCount: changeCount)
+        }
+        return controller
+    }()
     private var clipboardTimer: Timer?
-    private var lastPasteboardChangeCount = NSPasteboard.general.changeCount
+    private var pasteboardChanges = TranslationPasteboardChangeTracker(changeCount: NSPasteboard.general.changeCount)
     private var floatingButton: TranslationFloatingButtonController?
 
     init(aiService: TranslationAIService) {
@@ -61,7 +67,7 @@ final class ClipboardTranslationFeature {
         guard clipboardTimer == nil else {
             return
         }
-        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        pasteboardChanges = TranslationPasteboardChangeTracker(changeCount: NSPasteboard.general.changeCount)
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.checkClipboard()
         }
@@ -125,10 +131,9 @@ final class ClipboardTranslationFeature {
 
     private func checkClipboard() {
         let pasteboard = NSPasteboard.general
-        guard pasteboard.changeCount != lastPasteboardChangeCount else {
+        guard pasteboardChanges.shouldHandle(changeCount: pasteboard.changeCount) else {
             return
         }
-        lastPasteboardChangeCount = pasteboard.changeCount
 
         guard
             let text = pasteboard.string(forType: .string),
@@ -195,6 +200,24 @@ final class ClipboardTranslationFeature {
     }
 }
 
+struct TranslationPasteboardChangeTracker {
+    private var lastChangeCount: Int
+
+    init(changeCount: Int) {
+        lastChangeCount = changeCount
+    }
+
+    mutating func shouldHandle(changeCount: Int) -> Bool {
+        guard changeCount != lastChangeCount else { return false }
+        lastChangeCount = changeCount
+        return true
+    }
+
+    mutating func markOwnWrite(changeCount: Int) {
+        lastChangeCount = changeCount
+    }
+}
+
 private final class TranslationFloatingButtonController {
     private let text: String
     private let anchor: CGPoint
@@ -244,7 +267,7 @@ private final class TranslationFloatingButtonController {
             guard let self else { return }
             self.translateAction(self.text, self.source)
         }
-        panel.contentView = NSHostingView(rootView: view)
+        panel.contentView = TranslationInteractiveHostingView(rootView: view)
         panel.orderFrontRegardless()
         self.panel = panel
     }
@@ -287,6 +310,7 @@ private final class TranslationWindowController {
     var onTranslationStarted: (() -> Void)?
     var onTranslationCompleted: (() -> Void)?
     var onTranslationFinished: (() -> Void)?
+    var onResultCopied: ((Int) -> Void)?
 
     private let aiService: TranslationAIService
     private let historyStore = TranslationHistoryStore()
@@ -330,6 +354,7 @@ private final class TranslationWindowController {
         viewModel.onStarted = { [weak self] in self?.onTranslationStarted?() }
         viewModel.onCompleted = { [weak self] in self?.onTranslationCompleted?() }
         viewModel.onFinished = { [weak self] in self?.onTranslationFinished?() }
+        viewModel.onResultCopied = { [weak self] changeCount in self?.onResultCopied?(changeCount) }
     }
 
     private func ensurePanel() {
@@ -387,21 +412,25 @@ final class TranslationViewModel: ObservableObject {
     var onStarted: (() -> Void)?
     var onCompleted: (() -> Void)?
     var onFinished: (() -> Void)?
+    var onResultCopied: ((Int) -> Void)?
 
     private let aiService: TranslationAIService
     private let historyStore: TranslationHistoryStore
     private let userDefaults: UserDefaults
+    private let pasteboard: NSPasteboard
     private var currentTask: Task<Void, Never>?
     private var currentRequestID = UUID()
 
     init(
         aiService: TranslationAIService,
         historyStore: TranslationHistoryStore,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        pasteboard: NSPasteboard = .general
     ) {
         self.aiService = aiService
         self.historyStore = historyStore
         self.userDefaults = userDefaults
+        self.pasteboard = pasteboard
         history = historyStore.load()
         isHistoryEnabled = userDefaults.object(forKey: Self.historyEnabledDefaultsKey) as? Bool ?? true
     }
@@ -472,8 +501,10 @@ final class TranslationViewModel: ObservableObject {
         guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return
         }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(result, forType: .string)
+        pasteboard.clearContents()
+        if pasteboard.setString(result, forType: .string) {
+            onResultCopied?(pasteboard.changeCount)
+        }
     }
 
     func updateSourceText(_ text: String) {

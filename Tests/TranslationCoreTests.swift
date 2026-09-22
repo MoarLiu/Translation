@@ -1,4 +1,6 @@
 import Foundation
+import AppKit
+import SwiftUI
 import Testing
 @testable import TranslationCore
 
@@ -328,6 +330,115 @@ struct TranslationCoreTests {
             visibleFrame: CGRect(x: -500, y: -300, width: 500, height: 300)
         )
         #expect(clamped == CGPoint(x: -132, y: -294))
+
+        let anchor = TranslationScreenCoordinateConverter.appKitAnchor(
+            fromAccessibilityBounds: CGRect(x: -660, y: 400, width: 40, height: 50),
+            geometries: [TranslationDisplayGeometry(
+                cgBounds: CGRect(x: -1280, y: 0, width: 1280, height: 900),
+                appKitFrame: CGRect(x: -1280, y: 120, width: 1280, height: 900)
+            )]
+        )
+        #expect(anchor == CGPoint(x: -640, y: 560))
+    }
+
+    @MainActor
+    @Test
+    func floatingPanelHostingViewAcceptsFirstMouse() {
+        let hostingView = TranslationInteractiveHostingView(rootView: Text("Translate"))
+        #expect(hostingView.acceptsFirstMouse(for: nil))
+    }
+
+    @MainActor
+    @Test
+    func settingsPanelContentScrollsWhenStatusAppears() {
+        let snapshot = TranslationAISettingsSnapshot(settings: .default, hasStoredAPIKey: false)
+        let form = TranslationAISettingsFormModel(snapshot: snapshot)
+        let hostingView = NSHostingView(rootView: TranslationAISettingsPanelView(
+            snapshot: snapshot,
+            form: form,
+            onSave: { _ in },
+            onCancel: {}
+        ))
+        let width = hostingView.widthAnchor.constraint(equalToConstant: 520)
+        width.isActive = true
+        hostingView.layoutSubtreeIfNeeded()
+        let initialHeight = hostingView.fittingSize.height
+
+        form.baseURL = "http://localhost:1234/v1"
+        form.statusMessage = String(repeating: "Connection validation failed. ", count: 16)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hostingView.layoutSubtreeIfNeeded()
+
+        #expect(initialHeight > 300)
+        #expect(hostingView.fittingSize.height <= initialHeight + 1)
+    }
+
+    @MainActor
+    @Test
+    func copyingResultDoesNotTriggerClipboardOffer() throws {
+        let (environment, home) = try testEnvironment()
+        defer { cleanupTemporaryHome(home) }
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("translation-tests-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let viewModel = TranslationViewModel(
+            aiService: makeService { request in
+                response(for: request, status: 200, json: ["output_text": "unused"])
+            },
+            historyStore: TranslationHistoryStore(environment: environment),
+            pasteboard: pasteboard
+        )
+        var changes = TranslationPasteboardChangeTracker(changeCount: pasteboard.changeCount)
+        viewModel.onResultCopied = { changes.markOwnWrite(changeCount: $0) }
+
+        viewModel.translatedText = "Hello"
+        viewModel.copyResult()
+        #expect(pasteboard.string(forType: .string) == "Hello")
+        let handlesOwnCopy = changes.shouldHandle(changeCount: pasteboard.changeCount)
+        #expect(!handlesOwnCopy)
+
+        pasteboard.clearContents()
+        pasteboard.setString("External copy", forType: .string)
+        let handlesExternalCopy = changes.shouldHandle(changeCount: pasteboard.changeCount)
+        #expect(handlesExternalCopy)
+    }
+
+    @Test
+    func cancellingSelectionReadTerminatesRunningProcess() {
+        let operation = TranslationSelectionReadOperation()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["5"]
+        let finished = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global().async {
+            _ = operation.run(process)
+            finished.signal()
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while !process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        #expect(process.isRunning)
+        operation.cancel()
+        #expect(finished.wait(timeout: .now() + 2) == .success)
+        #expect(operation.isCancelled)
+
+        let notStarted = TranslationSelectionReadOperation()
+        notStarted.cancel()
+        let skipped = Process()
+        skipped.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        skipped.arguments = ["5"]
+        #expect(notStarted.run(skipped) == nil)
+    }
+
+    @Test
+    func selectionScriptProcessReturnsText() {
+        let operation = TranslationSelectionReadOperation()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "return \"first\" & linefeed & \"second\""]
+        let output = operation.run(process)
+        #expect(String(data: output ?? Data(), encoding: .utf8) == "first\nsecond\n")
     }
 
     @MainActor

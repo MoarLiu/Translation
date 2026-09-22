@@ -2,6 +2,11 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+struct TranslationDisplayGeometry {
+    let cgBounds: CGRect
+    let appKitFrame: CGRect
+}
+
 enum TranslationAccessibilityPermission {
     static var isTrusted: Bool {
         AXIsProcessTrusted()
@@ -38,17 +43,21 @@ enum TranslationScreenCoordinateConverter {
         return appKitPoint(
             fromAccessibilityPoint: point,
             cgDisplayBounds: geometry.cgBounds,
-            appKitScreenFrame: geometry.screen.frame
+            appKitScreenFrame: geometry.appKitFrame
         )
     }
 
-    static func appKitAnchor(fromAccessibilityBounds bounds: CGRect, downwardOffset: CGFloat = 10) -> CGPoint? {
-        guard let geometry = displayGeometry(
-            containingAccessibilityPoint: CGPoint(x: bounds.midX, y: bounds.midY)
-        ) else {
+    static func appKitAnchor(
+        fromAccessibilityBounds bounds: CGRect,
+        geometries: [TranslationDisplayGeometry],
+        downwardOffset: CGFloat = 10
+    ) -> CGPoint? {
+        guard let geometry = geometries.first(where: {
+            $0.cgBounds.containsInclusive(CGPoint(x: bounds.midX, y: bounds.midY))
+        }) else {
             return nil
         }
-        let screenFrame = geometry.screen.frame
+        let screenFrame = geometry.appKitFrame
         let convertedPoint = appKitPoint(
             fromAccessibilityPoint: CGPoint(x: bounds.midX, y: bounds.maxY + downwardOffset),
             cgDisplayBounds: geometry.cgBounds,
@@ -84,7 +93,7 @@ enum TranslationScreenCoordinateConverter {
         NSScreen.screens.first { $0.frame.containsInclusive(point) }
     }
 
-    private static func currentDisplayGeometries() -> [(screen: NSScreen, cgBounds: CGRect)] {
+    static func currentDisplayGeometries() -> [TranslationDisplayGeometry] {
         NSScreen.screens.compactMap { screen in
             guard
                 let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
@@ -96,13 +105,13 @@ enum TranslationScreenCoordinateConverter {
             guard !bounds.isNull, !bounds.isEmpty else {
                 return nil
             }
-            return (screen: screen, cgBounds: bounds)
+            return TranslationDisplayGeometry(cgBounds: bounds, appKitFrame: screen.frame)
         }
     }
 
     private static func displayGeometry(
         containingAccessibilityPoint point: CGPoint
-    ) -> (screen: NSScreen, cgBounds: CGRect)? {
+    ) -> TranslationDisplayGeometry? {
         currentDisplayGeometries().first { $0.cgBounds.containsInclusive(point) }
     }
 }
@@ -119,9 +128,76 @@ struct TranslationSelectionSnapshot: Equatable {
     let appName: String?
 }
 
+private struct TranslationForegroundApplication {
+    let processIdentifier: pid_t
+    let bundleIdentifier: String?
+    let name: String?
+}
+
 private struct TranslationSelectionReadAnchor {
     let panelAnchor: CGPoint
     let accessibilityHitPoint: CGPoint
+    let displayGeometries: [TranslationDisplayGeometry]
+    let foregroundApplication: TranslationForegroundApplication?
+}
+
+final class TranslationSelectionReadOperation {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var process: Process?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        terminateProcessLocked()
+        lock.unlock()
+    }
+
+    func terminateRunningProcess() {
+        lock.lock()
+        terminateProcessLocked()
+        lock.unlock()
+    }
+
+    func run(_ process: Process) -> Data? {
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+
+        lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            return nil
+        }
+        do {
+            try process.run()
+            self.process = process
+        } catch {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        lock.lock()
+        self.process = nil
+        let succeeded = !cancelled && process.terminationStatus == 0
+        lock.unlock()
+        return succeeded ? data : nil
+    }
+
+    private func terminateProcessLocked() {
+        if let process, process.isRunning {
+            process.terminate()
+        }
+    }
 }
 
 final class TranslationSelectionMonitor {
@@ -132,6 +208,7 @@ final class TranslationSelectionMonitor {
     private let readQueue = DispatchQueue(label: "com.crazyjal.translation.selection-read", qos: .userInitiated)
     private var monitors: [Any] = []
     private var pendingRead: DispatchWorkItem?
+    private var activeRead: TranslationSelectionReadOperation?
     private var pendingReadID = UUID()
     private var mouseDownLocation: CGPoint?
     private var draggedSinceMouseDown = false
@@ -159,16 +236,20 @@ final class TranslationSelectionMonitor {
         ]
 
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: eventMask, handler: { [weak self] event in
-            self?.handle(event)
+            if Thread.isMainThread {
+                self?.handle(event)
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.handle(event) }
+            }
         }) {
             monitors.append(monitor)
         }
     }
 
     func stop() {
-        pendingRead?.cancel()
-        pendingRead = nil
-        pendingReadID = UUID()
+        invalidatePendingRead()
+        mouseDownLocation = nil
+        draggedSinceMouseDown = false
 
         for monitor in monitors {
             NSEvent.removeMonitor(monitor)
@@ -178,8 +259,10 @@ final class TranslationSelectionMonitor {
     }
 
     private func handle(_ event: NSEvent) {
+        guard isRunning else { return }
         switch event.type {
         case .leftMouseDown:
+            invalidatePendingRead()
             let mouseLocation = NSEvent.mouseLocation
             if shouldIgnoreMouseDown?(mouseLocation) == true {
                 return
@@ -202,6 +285,7 @@ final class TranslationSelectionMonitor {
             }
 
         case .rightMouseDown:
+            invalidatePendingRead()
             onSelectionChanged?(nil)
 
         case .keyUp:
@@ -237,14 +321,23 @@ final class TranslationSelectionMonitor {
     }
 
     private func currentReadAnchor() -> TranslationSelectionReadAnchor {
-        TranslationSelectionReadAnchor(
+        let foreground = NSWorkspace.shared.frontmostApplication
+        return TranslationSelectionReadAnchor(
             panelAnchor: NSEvent.mouseLocation,
-            accessibilityHitPoint: CGEvent(source: nil)?.location ?? NSEvent.mouseLocation
+            accessibilityHitPoint: CGEvent(source: nil)?.location ?? NSEvent.mouseLocation,
+            displayGeometries: TranslationScreenCoordinateConverter.currentDisplayGeometries(),
+            foregroundApplication: foreground.map {
+                TranslationForegroundApplication(
+                    processIdentifier: $0.processIdentifier,
+                    bundleIdentifier: $0.bundleIdentifier,
+                    name: $0.localizedName
+                )
+            }
         )
     }
 
     private func scheduleRead(anchor: TranslationSelectionReadAnchor) {
-        pendingRead?.cancel()
+        invalidatePendingRead()
         let readID = UUID()
         pendingReadID = readID
 
@@ -252,6 +345,7 @@ final class TranslationSelectionMonitor {
     }
 
     private func scheduleReadAttempt(anchor: TranslationSelectionReadAnchor, readID: UUID, attempt: Int) {
+        let operation = TranslationSelectionReadOperation()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else {
                 return
@@ -260,15 +354,17 @@ final class TranslationSelectionMonitor {
                 return
             }
 
+            self.activeRead = operation
             self.readQueue.async { [weak self] in
                 guard let self else {
                     return
                 }
-                let snapshot = self.reader.read(anchor: anchor)
+                let snapshot = self.reader.read(anchor: anchor, operation: operation)
                 DispatchQueue.main.async {
                     guard self.pendingReadID == readID else {
                         return
                     }
+                    self.activeRead = nil
                     if let snapshot {
                         self.pendingRead = nil
                         self.onSelectionChanged?(snapshot)
@@ -289,6 +385,14 @@ final class TranslationSelectionMonitor {
         pendingRead = workItem
         let delay = Self.readRetryDelays[min(attempt, Self.readRetryDelays.count - 1)]
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func invalidatePendingRead() {
+        pendingRead?.cancel()
+        pendingRead = nil
+        activeRead?.cancel()
+        activeRead = nil
+        pendingReadID = UUID()
     }
 }
 
@@ -311,17 +415,19 @@ private final class TranslationSelectionReader {
     private let messagingTimeout: Float = 0.25
     private let browserSelectionReader = TranslationBrowserSelectionReader()
 
-    func read(anchor fallbackAnchor: TranslationSelectionReadAnchor) -> TranslationSelectionSnapshot? {
-        guard TranslationAccessibilityPermission.isTrusted else {
+    func read(anchor fallbackAnchor: TranslationSelectionReadAnchor, operation: TranslationSelectionReadOperation) -> TranslationSelectionSnapshot? {
+        guard !operation.isCancelled, TranslationAccessibilityPermission.isTrusted else {
             return nil
         }
 
-        if let browserSelection = browserSelectionReader.read(anchor: fallbackAnchor.panelAnchor) {
+        if let browserSelection = browserSelectionReader.read(anchor: fallbackAnchor, operation: operation) {
             return browserSelection
         }
 
-        let candidates = selectionCandidates(anchor: fallbackAnchor)
+        guard !operation.isCancelled else { return nil }
+        let candidates = selectionCandidates(anchor: fallbackAnchor, operation: operation)
         for candidate in candidates {
+            guard !operation.isCancelled else { return nil }
             if let snapshot = snapshot(from: candidate, fallbackAnchor: fallbackAnchor) {
                 return snapshot
             }
@@ -330,15 +436,16 @@ private final class TranslationSelectionReader {
         return nil
     }
 
-    private func selectionCandidates(anchor fallbackAnchor: TranslationSelectionReadAnchor) -> [AXUIElement] {
+    private func selectionCandidates(anchor fallbackAnchor: TranslationSelectionReadAnchor, operation: TranslationSelectionReadOperation) -> [AXUIElement] {
         var candidates: [AXUIElement] = []
 
         if let focusedElement = focusedElement() {
-            candidates.append(contentsOf: relatedCandidates(from: focusedElement))
+            candidates.append(contentsOf: relatedCandidates(from: focusedElement, operation: operation))
         }
 
+        guard !operation.isCancelled else { return [] }
         if let pointedElement = element(at: fallbackAnchor.accessibilityHitPoint) {
-            candidates.append(contentsOf: relatedCandidates(from: pointedElement))
+            candidates.append(contentsOf: relatedCandidates(from: pointedElement, operation: operation))
         }
 
         return candidates
@@ -363,34 +470,35 @@ private final class TranslationSelectionReader {
         return (focusedElementValue as! AXUIElement)
     }
 
-    private func relatedCandidates(from element: AXUIElement) -> [AXUIElement] {
+    private func relatedCandidates(from element: AXUIElement, operation: TranslationSelectionReadOperation) -> [AXUIElement] {
         var candidates: [AXUIElement] = []
         candidates.append(element)
 
-        let parents = parentChain(from: element)
+        let parents = parentChain(from: element, operation: operation)
         candidates.append(contentsOf: parents)
 
         for base in [element] + parents {
+            guard !operation.isCancelled else { return [] }
             if let activeElement = activeElement(in: base) {
                 candidates.append(activeElement)
-                candidates.append(contentsOf: parentChain(from: activeElement))
+                candidates.append(contentsOf: parentChain(from: activeElement, operation: operation))
             }
         }
 
-        candidates.append(contentsOf: descendantCandidates(from: candidates))
+        candidates.append(contentsOf: descendantCandidates(from: candidates, operation: operation))
         return candidates
     }
 
     private func snapshot(from element: AXUIElement, fallbackAnchor: TranslationSelectionReadAnchor) -> TranslationSelectionSnapshot? {
         setMessagingTimeout(for: element)
-        guard let selectedText = selectedText(in: element) else {
+        guard let selectedText = selectedText(in: element, geometries: fallbackAnchor.displayGeometries) else {
             return nil
         }
 
         return TranslationSelectionSnapshot(
             text: selectedText.text,
-            anchor: selectedText.anchor ?? selectedTextAnchor(in: element) ?? fallbackAnchor.panelAnchor,
-            appName: appName(for: element)
+            anchor: selectedText.anchor ?? selectedTextAnchor(in: element, geometries: fallbackAnchor.displayGeometries) ?? fallbackAnchor.panelAnchor,
+            appName: appName(for: element, foreground: fallbackAnchor.foregroundApplication)
         )
     }
 
@@ -410,11 +518,12 @@ private final class TranslationSelectionReader {
         return elementValue
     }
 
-    private func parentChain(from element: AXUIElement) -> [AXUIElement] {
+    private func parentChain(from element: AXUIElement, operation: TranslationSelectionReadOperation) -> [AXUIElement] {
         var parents: [AXUIElement] = []
         var currentElement = element
 
         for _ in 0..<maxParentDepth {
+            guard !operation.isCancelled else { break }
             guard let parent = parent(of: currentElement) else {
                 break
             }
@@ -460,13 +569,14 @@ private final class TranslationSelectionReader {
         return (activeElementValue as! AXUIElement)
     }
 
-    private func descendantCandidates(from roots: [AXUIElement]) -> [AXUIElement] {
+    private func descendantCandidates(from roots: [AXUIElement], operation: TranslationSelectionReadOperation) -> [AXUIElement] {
         var results: [AXUIElement] = []
         var queue = roots.map { (element: $0, depth: 0) }
         var visitedCount = 0
 
         while !queue.isEmpty,
-              visitedCount < maxChildSearchCount {
+              visitedCount < maxChildSearchCount,
+              !operation.isCancelled {
             let item = queue.removeFirst()
             guard item.depth < maxChildSearchDepth else {
                 continue
@@ -508,16 +618,16 @@ private final class TranslationSelectionReader {
         }
     }
 
-    private func selectedText(in element: AXUIElement) -> SelectedTextResult? {
+    private func selectedText(in element: AXUIElement, geometries: [TranslationDisplayGeometry]) -> SelectedTextResult? {
         if let selectedText = selectedTextAttribute(in: element) {
             return SelectedTextResult(text: selectedText, anchor: nil)
         }
 
-        if let selectedText = selectedTextFromRanges(in: element) {
+        if let selectedText = selectedTextFromRanges(in: element, geometries: geometries) {
             return selectedText
         }
 
-        return selectedTextFromWebMarkerRange(in: element)
+        return selectedTextFromWebMarkerRange(in: element, geometries: geometries)
     }
 
     private func selectedTextAttribute(in element: AXUIElement) -> String? {
@@ -538,7 +648,7 @@ private final class TranslationSelectionReader {
         return trimmed.isEmpty ? nil : selectedText
     }
 
-    private func selectedTextFromRanges(in element: AXUIElement) -> SelectedTextResult? {
+    private func selectedTextFromRanges(in element: AXUIElement, geometries: [TranslationDisplayGeometry]) -> SelectedTextResult? {
         setMessagingTimeout(for: element)
         var rangesValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
@@ -561,7 +671,7 @@ private final class TranslationSelectionReader {
             }
 
             if anchor == nil {
-                anchor = boundsAnchor(for: range as CFTypeRef, in: element, attribute: kAXBoundsForRangeParameterizedAttribute as CFString)
+                anchor = boundsAnchor(for: range as CFTypeRef, in: element, attribute: kAXBoundsForRangeParameterizedAttribute as CFString, geometries: geometries)
             }
 
             var stringValue: CFTypeRef?
@@ -590,7 +700,7 @@ private final class TranslationSelectionReader {
         return SelectedTextResult(text: text, anchor: anchor)
     }
 
-    private func selectedTextFromWebMarkerRange(in element: AXUIElement) -> SelectedTextResult? {
+    private func selectedTextFromWebMarkerRange(in element: AXUIElement, geometries: [TranslationDisplayGeometry]) -> SelectedTextResult? {
         setMessagingTimeout(for: element)
         var rangeValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
@@ -624,7 +734,8 @@ private final class TranslationSelectionReader {
         let anchor = boundsAnchor(
             for: rangeValue,
             in: element,
-            attribute: WebAccessibility.boundsForTextMarkerRange
+            attribute: WebAccessibility.boundsForTextMarkerRange,
+            geometries: geometries
         )
         return SelectedTextResult(text: selectedText, anchor: anchor)
     }
@@ -641,7 +752,7 @@ private final class TranslationSelectionReader {
         return nil
     }
 
-    private func selectedTextAnchor(in element: AXUIElement) -> CGPoint? {
+    private func selectedTextAnchor(in element: AXUIElement, geometries: [TranslationDisplayGeometry]) -> CGPoint? {
         setMessagingTimeout(for: element)
         var selectedRangeValue: CFTypeRef?
 
@@ -674,10 +785,10 @@ private final class TranslationSelectionReader {
             return nil
         }
 
-        return TranslationScreenCoordinateConverter.appKitAnchor(fromAccessibilityBounds: rect)
+        return TranslationScreenCoordinateConverter.appKitAnchor(fromAccessibilityBounds: rect, geometries: geometries)
     }
 
-    private func boundsAnchor(for range: CFTypeRef, in element: AXUIElement, attribute: CFString) -> CGPoint? {
+    private func boundsAnchor(for range: CFTypeRef, in element: AXUIElement, attribute: CFString, geometries: [TranslationDisplayGeometry]) -> CGPoint? {
         setMessagingTimeout(for: element)
         var boundsValue: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(
@@ -694,7 +805,7 @@ private final class TranslationSelectionReader {
             return nil
         }
 
-        return TranslationScreenCoordinateConverter.appKitAnchor(fromAccessibilityBounds: rect)
+        return TranslationScreenCoordinateConverter.appKitAnchor(fromAccessibilityBounds: rect, geometries: geometries)
     }
 
     private func rect(from value: CFTypeRef) -> CGRect? {
@@ -715,14 +826,14 @@ private final class TranslationSelectionReader {
         return rect
     }
 
-    private func appName(for element: AXUIElement) -> String? {
+    private func appName(for element: AXUIElement, foreground: TranslationForegroundApplication?) -> String? {
         setMessagingTimeout(for: element)
         var processIdentifier: pid_t = 0
         guard AXUIElementGetPid(element, &processIdentifier) == .success else {
             return nil
         }
 
-        return NSRunningApplication(processIdentifier: processIdentifier)?.localizedName
+        return processIdentifier == foreground?.processIdentifier ? foreground?.name : nil
     }
 
     private func setMessagingTimeout(for element: AXUIElement) {
@@ -743,43 +854,49 @@ private final class TranslationBrowserSelectionReader {
 
     private var chromeAutomationCooldownUntil: Date?
 
-    func read(anchor fallbackAnchor: CGPoint) -> TranslationSelectionSnapshot? {
-        guard let application = NSWorkspace.shared.frontmostApplication,
+    func read(anchor: TranslationSelectionReadAnchor, operation: TranslationSelectionReadOperation) -> TranslationSelectionSnapshot? {
+        guard let application = anchor.foregroundApplication,
               let bundleIdentifier = application.bundleIdentifier,
               Self.chromeBundleIdentifiers.contains(bundleIdentifier)
         else {
             return nil
         }
 
-        guard !isChromeAutomationCoolingDown else {
+        guard !operation.isCancelled, !isChromeAutomationCoolingDown else {
             return nil
         }
 
-        guard let selectedText = selectedTextInChrome(bundleIdentifier: bundleIdentifier) else {
+        guard let selectedText = selectedTextInChrome(bundleIdentifier: bundleIdentifier, operation: operation) else {
             return nil
         }
 
         return TranslationSelectionSnapshot(
             text: selectedText,
-            anchor: fallbackAnchor,
-            appName: application.localizedName
+            anchor: anchor.panelAnchor,
+            appName: application.name
         )
     }
 
-    private func selectedTextInChrome(bundleIdentifier: String) -> String? {
-        let source = chromeSelectionScript(bundleIdentifier: bundleIdentifier)
-        var error: NSDictionary?
-        guard let script = NSAppleScript(source: source) else {
-            startChromeAutomationCooldown(error: error)
+    private func selectedTextInChrome(bundleIdentifier: String, operation: TranslationSelectionReadOperation) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", chromeSelectionScript(bundleIdentifier: bundleIdentifier)]
+
+        // The script has its own three-second Apple Event timeout; this also bounds
+        // launch and permission waits without blocking the UI or the read queue.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak operation] in
+            operation?.terminateRunningProcess()
+        }
+        guard let data = operation.run(process), var selectedText = String(data: data, encoding: .utf8) else {
+            if !operation.isCancelled {
+                startChromeAutomationCooldown()
+            }
             return nil
         }
 
-        let output = script.executeAndReturnError(&error)
-        guard error == nil, let selectedText = output.stringValue else {
-            startChromeAutomationCooldown(error: error)
-            return nil
+        if selectedText.hasSuffix("\n") {
+            selectedText.removeLast()
         }
-
         let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : selectedText
     }
@@ -797,11 +914,7 @@ private final class TranslationBrowserSelectionReader {
         return false
     }
 
-    private func startChromeAutomationCooldown(error: NSDictionary?) {
-        guard error != nil else {
-            return
-        }
-
+    private func startChromeAutomationCooldown() {
         chromeAutomationCooldownUntil = Date().addingTimeInterval(Self.automationErrorCooldown)
     }
 
@@ -810,7 +923,7 @@ private final class TranslationBrowserSelectionReader {
         with timeout of \#(Self.automationTimeoutSeconds) seconds
             tell application id "\#(bundleIdentifier)"
                 if not (exists front window) then return ""
-                set selectedText to execute active tab of front window javascript "(() => { const selection = window.getSelection(); return selection ? selection.toString() : String(); })();"
+                set selectedText to execute active tab of front window javascript "(() => { const selection = window.getSelection(); const text = selection ? selection.toString() : String(); return text.length <= 65536 ? text : String(); })();"
                 return selectedText
             end tell
         end timeout

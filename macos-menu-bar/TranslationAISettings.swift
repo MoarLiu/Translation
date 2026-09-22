@@ -300,7 +300,7 @@ enum TranslationAISettingsPanel {
     }
 }
 
-private final class TranslationAISettingsFormModel: ObservableObject {
+final class TranslationAISettingsFormModel: ObservableObject {
     @Published var providerName: String
     @Published var baseURL: String
     @Published var model: String
@@ -318,60 +318,37 @@ private final class TranslationAISettingsFormModel: ObservableObject {
     }
 }
 
-private struct TranslationAISettingsPanelView: View {
+struct TranslationAISettingsPanelView: View {
     let snapshot: TranslationAISettingsSnapshot
     @ObservedObject var form: TranslationAISettingsFormModel
     let onSave: (TranslationAISettingsInput) -> Void
     let onCancel: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            TranslationModalHeader(
-                icon: "sparkles",
-                title: TranslationL10n.text("Translation AI"),
-                message: TranslationL10n.text("Configure the OpenAI-compatible provider used by translation.")
-            )
-
-            VStack(alignment: .leading, spacing: 12) {
-                field(TranslationL10n.text("Provider Name")) {
-                    TextField(TranslationL10n.text("Translation AI"), text: $form.providerName)
-                        .textFieldStyle(.roundedBorder)
-                }
-                field(TranslationL10n.text("API Base URL")) {
-                    TextField("https://api.openai.com/v1", text: $form.baseURL)
-                        .textFieldStyle(.roundedBorder)
-                }
-                if let warning = TranslationProviderBaseURLPolicy.warningMessage(for: form.baseURL) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(warning)
-                    }
-                    .font(.system(size: 12))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                field(TranslationL10n.text("Model")) {
-                    TextField("gpt-4o-mini", text: $form.model)
-                        .textFieldStyle(.roundedBorder)
-                }
-                field(TranslationL10n.text("API Key")) {
-                    SecureField(
-                        snapshot.hasStoredAPIKey && !requiresNewAPIKey
-                            ? TranslationL10n.text("Leave blank to keep stored key")
-                            : TranslationL10n.text("Paste API key"),
-                        text: $form.apiKey
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    TranslationModalHeader(
+                        icon: "sparkles",
+                        title: TranslationL10n.text("Translation AI"),
+                        message: TranslationL10n.text("Configure the OpenAI-compatible provider used by translation.")
                     )
-                    .textFieldStyle(.roundedBorder)
+
+                    fields
+
+                    if !form.statusMessage.isEmpty {
+                        Text(form.statusMessage)
+                            .font(.system(size: 12))
+                            .foregroundStyle(form.statusTone.color)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+                .padding(22)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(idealHeight: 390)
 
-            if !form.statusMessage.isEmpty {
-                Text(form.statusMessage)
-                    .font(.system(size: 12))
-                    .foregroundStyle(form.statusTone.color)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
+            Divider()
             HStack {
                 Spacer()
                 Button(TranslationL10n.text("Cancel"), action: onCancel)
@@ -381,8 +358,44 @@ private struct TranslationAISettingsPanelView: View {
                 }
                 .keyboardShortcut(.defaultAction)
             }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
         }
-        .padding(22)
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            field(TranslationL10n.text("Provider Name")) {
+                TextField(TranslationL10n.text("Translation AI"), text: $form.providerName)
+                    .textFieldStyle(.roundedBorder)
+            }
+            field(TranslationL10n.text("API Base URL")) {
+                TextField("https://api.openai.com/v1", text: $form.baseURL)
+                    .textFieldStyle(.roundedBorder)
+            }
+            if let warning = TranslationProviderBaseURLPolicy.warningMessage(for: form.baseURL) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(warning)
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            field(TranslationL10n.text("Model")) {
+                TextField("gpt-4o-mini", text: $form.model)
+                    .textFieldStyle(.roundedBorder)
+            }
+            field(TranslationL10n.text("API Key")) {
+                SecureField(
+                    snapshot.hasStoredAPIKey && !requiresNewAPIKey
+                        ? TranslationL10n.text("Leave blank to keep stored key")
+                        : TranslationL10n.text("Paste API key"),
+                    text: $form.apiKey
+                )
+                .textFieldStyle(.roundedBorder)
+            }
+        }
     }
 
     private var requiresNewAPIKey: Bool {

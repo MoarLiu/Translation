@@ -1,5 +1,12 @@
 # Changelog
 
+## Translation 1.1.1 (2026-09-22)
+
+- Made selected-text reads cancellable and moved Chrome automation into a bounded background process, keeping AppKit state capture on the main thread.
+- Fixed the floating Translate button so its first click works in the non-activating panel.
+- Kept AI settings actions accessible when warnings or validation messages expand the form.
+- Prevented copied translation results from triggering another clipboard popup.
+
 ## Translation 1.1.0 (2026-07-11)
 
 - Stopped the manual translation window from reading or sending clipboard contents until the user explicitly requests translation.

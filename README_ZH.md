@@ -72,8 +72,8 @@ SWIFTC_TARGET=x86_64-apple-macosx12.0 ./script/build_and_run.sh --verify
 发布 preflight 会先运行测试，再分别构建 `arm64-apple-macosx12.0` 和 `x86_64-apple-macosx12.0` release binary，通过 `lipo` 合并，并生成：
 
 ```text
-dist/Translation-1.1.0-macos-universal.dmg
-dist/Translation-1.1.0-macos-universal.dmg.sha256
+dist/Translation-1.1.1-macos-universal.dmg
+dist/Translation-1.1.1-macos-universal.dmg.sha256
 ```
 
 随后脚本会验证 checksum，以只读方式挂载 DMG，并检查版本号、build number、bundle identifier、最低系统版本、精确架构集合和代码签名。打包过程不会结束正在运行的应用。`./script/package_dmg.sh` 默认同样先运行测试；`./script/verify_dmg.sh <DMG 路径>` 可单独复验已有产物。
@@ -101,4 +101,4 @@ Developer ID 构建会启用 hardened runtime，并签入 `script/Translation.en
 
 GitHub Actions 会使用 ad-hoc 签名执行完整 universal preflight；在没有仓库签名密钥时，CI 不会尝试公证。
 
-当前版本：`1.1.0`。
+当前版本：`1.1.1`。
